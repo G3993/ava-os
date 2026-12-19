@@ -17,9 +17,9 @@ static std::string readFile(const std::string& p) {
 }
 
 bool ShaderHost::readOutput(std::vector<unsigned char>& rgba) const {
-    if (!outFbo_) return false;
+    if (!rawFbo_) return false;
     rgba.resize((size_t)renderW * renderH * 4);
-    glBindFramebuffer(GL_FRAMEBUFFER, outFbo_);
+    glBindFramebuffer(GL_FRAMEBUFFER, rawFbo_);   // the shader's own colours, before the look pass
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(0, 0, renderW, renderH, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -92,6 +92,7 @@ void main() {
 
 bool ShaderHost::load(int idx) {
     if (idx < 0 || idx >= (int)entries_.size()) return false;
+    ext_ = false;
     lastError.clear();
     std::string src = readFile(libDir_ + "/" + entries_[idx].file);
     if (src.empty()) { lastError = "read failed: " + entries_[idx].file; return false; }
@@ -364,6 +365,11 @@ void ShaderHost::allocTargets() {
     glBindFramebuffer(GL_FRAMEBUFFER, outFbo_);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, outTex_, 0);
     glClear(GL_COLOR_BUFFER_BIT);
+    rawTex_ = makeTex(renderW, renderH);
+    glGenFramebuffers(1, &rawFbo_);
+    glBindFramebuffer(GL_FRAMEBUFFER, rawFbo_);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rawTex_, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
     if (!fftTex_) {
@@ -391,6 +397,8 @@ void ShaderHost::destroyGL() {
     targets_.clear();
     if (outTex_) { glDeleteTextures(1, &outTex_); outTex_ = 0; }
     if (outFbo_) { glDeleteFramebuffers(1, &outFbo_); outFbo_ = 0; }
+    if (rawTex_) { glDeleteTextures(1, &rawTex_); rawTex_ = 0; }
+    if (rawFbo_) { glDeleteFramebuffers(1, &rawFbo_); rawFbo_ = 0; }
     if (prog_) { glDeleteProgram(prog_); prog_ = 0; }
 }
 
@@ -582,7 +590,7 @@ void ShaderHost::render(float timeSec, const AudioUniforms& au,
             t.front = write;
             lastTargetIdx = pass.targetIdx;
         } else {
-            glBindFramebuffer(GL_FRAMEBUFFER, outFbo_);
+            glBindFramebuffer(GL_FRAMEBUFFER, rawFbo_);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
             lastTargetIdx = -1;
         }
@@ -592,12 +600,96 @@ void ShaderHost::render(float timeSec, const AudioUniforms& au,
     if (lastTargetIdx >= 0) {
         Target& t = targets_[lastTargetIdx];
         glBindFramebuffer(GL_READ_FRAMEBUFFER, t.fbo[t.front]);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, outFbo_);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, rawFbo_);
         glBlitFramebuffer(0, 0, renderW, renderH, 0, 0, renderW, renderH,
                           GL_COLOR_BUFFER_BIT, GL_NEAREST);
     }
+
+    grade();
+}
+
+void ShaderHost::grade() {
+    // the look pass: raw picture → output. Black and white (printed in the tint
+    // colour) at saturation 0, the shader's own colours at 1.
+    if (!gradeProg_) {
+        static const char* vs = R"(#version 330 core
+const vec2 v[4] = vec2[4](vec2(-1,-1), vec2(1,-1), vec2(-1,1), vec2(1,1));
+out vec2 uv;
+void main(){ uv = v[gl_VertexID]*0.5+0.5; gl_Position = vec4(v[gl_VertexID],0,1); }
+)";
+        static const char* fsrc = R"(#version 330 core
+in vec2 uv; out vec4 o;
+uniform sampler2D t; uniform float sat; uniform vec3 tint;
+void main(){
+    vec4 c = texture(t, uv);
+    float l = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
+    float m = max(tint.r, max(tint.g, tint.b));
+    vec3 k = m > 0.02 ? tint / m : vec3(1.0);
+    // printed in the tint; the brightest parts run back toward white so a
+    // deep colour still has highlights
+    vec3 mono = mix(l * k, vec3(l), 0.55 * smoothstep(0.62, 1.0, l));
+    o = vec4(mix(mono, c.rgb, clamp(sat, 0.0, 1.0)), c.a);
+}
+)";
+        GLuint v = glCreateShader(GL_VERTEX_SHADER);
+        glShaderSource(v, 1, &vs, nullptr); glCompileShader(v);
+        GLuint f = glCreateShader(GL_FRAGMENT_SHADER);
+        glShaderSource(f, 1, &fsrc, nullptr); glCompileShader(f);
+        gradeProg_ = glCreateProgram();
+        glAttachShader(gradeProg_, v); glAttachShader(gradeProg_, f);
+        glLinkProgram(gradeProg_);
+        glDeleteShader(v); glDeleteShader(f);
+    }
+    glUseProgram(gradeProg_);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, rawTex_);
+    glUniform1i(glGetUniformLocation(gradeProg_, "t"), 0);
+    glUniform1f(glGetUniformLocation(gradeProg_, "sat"), gradeSat);
+    glUniform3f(glGetUniformLocation(gradeProg_, "tint"), gradeTint[0], gradeTint[1], gradeTint[2]);
+    glBindFramebuffer(GL_FRAMEBUFFER, outFbo_);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glBindVertexArray(0);
+}
+
+void ShaderHost::showTexture(GLuint tex, int tw, int th) {
+    if (prog_ || !tex || tw <= 0 || th <= 0) return;
+    if (!rawFbo_) allocTargets();          // no shader: only the raw and output pictures exist
+    static GLuint bp = 0;
+    if (!bp) {
+        static const char* vs = R"(#version 330 core
+const vec2 v[4] = vec2[4](vec2(-1,-1), vec2(1,-1), vec2(-1,1), vec2(1,1));
+out vec2 uv;
+void main(){ uv = v[gl_VertexID]*0.5+0.5; gl_Position = vec4(v[gl_VertexID],0,1); }
+)";
+        static const char* fsrc = R"(#version 330 core
+in vec2 uv; out vec4 o;
+uniform sampler2D t; uniform vec2 k;
+void main(){ vec2 q = (uv - 0.5) * k + 0.5; o = vec4(texture(t, vec2(q.x, 1.0 - q.y)).rgb, 1.0); }
+)";
+        GLuint v = glCreateShader(GL_VERTEX_SHADER);
+        glShaderSource(v, 1, &vs, nullptr); glCompileShader(v);
+        GLuint f = glCreateShader(GL_FRAGMENT_SHADER);
+        glShaderSource(f, 1, &fsrc, nullptr); glCompileShader(f);
+        bp = glCreateProgram();
+        glAttachShader(bp, v); glAttachShader(bp, f);
+        glLinkProgram(bp);
+        glDeleteShader(v); glDeleteShader(f);
+    }
+    ext_ = true;
+    glBindVertexArray(vao_);
+    glDisable(GL_BLEND);
+    glViewport(0, 0, renderW, renderH);
+    glUseProgram(bp);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glUniform1i(glGetUniformLocation(bp, "t"), 0);
+    // fill the frame, cropping what does not fit
+    const float va = (float)tw / (float)th, oa = (float)renderW / (float)renderH;
+    glUniform2f(glGetUniformLocation(bp, "k"), va > oa ? oa / va : 1.0f, va > oa ? 1.0f : va / oa);
+    glBindFramebuffer(GL_FRAMEBUFFER, rawFbo_);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    grade();
 }
 
 // ── fullscreen textured blit (per-context resources) ──

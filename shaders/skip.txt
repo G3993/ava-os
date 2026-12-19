@@ -1,0 +1,12 @@
+# shaders the app cannot run (they need image inputs it does not supply, or render black)
+# found by: "AVA OS" --shadertest after tools/refresh_shaders.py, 2026-12-18. New arrivals only.
+pixel_sort.fs
+body_garden.fs
+brain_scans.fs
+webrtc_stream.fs
+never_lift_the_pen.fs
+sculpturer.fs
+nyc_laser_sculptor.fs
+ny_liberty.fs
+ny_city_skin.fs
+ny_stitch_city.fs

@@ -1,6 +1,7 @@
 #include <unistd.h>
 #include <cmath>
 #include "audio_out.h"
+#include "air_out.h"
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
 #include <vector>
@@ -68,6 +69,11 @@ std::vector<OutDevice> listOutputDevices() {
 
         out.push_back({id, name, ch, rate});
     }
+    // the bed's own controller, while it is announcing itself on the network
+    air::startDiscovery();
+    std::string bedName;
+    if (air::bedFound(&bedName))
+        out.push_back({air::kDeviceId, "AVA Bed over Wi-Fi (" + bedName + ")", air::kChannels, 48000.0});
     return out;
 }
 
@@ -82,6 +88,7 @@ static OSStatus renderCB(void* inRefCon, AudioUnitRenderActionFlags*,
 }
 
 float deviceHwVolume(unsigned deviceID) {
+    if (deviceID == air::kDeviceId) return -1.0f;   // no hardware knob on the network
     float sum = 0;
     int cnt = 0;
     for (UInt32 el = 0; el < 32; el++) {
@@ -99,6 +106,7 @@ float deviceHwVolume(unsigned deviceID) {
 }
 
 bool maxDeviceHwVolume(unsigned deviceID) {
+    if (deviceID == air::kDeviceId) return false;
     bool any = false;
     for (UInt32 el = 0; el < 32; el++) {
         AudioObjectPropertyAddress va = {kAudioDevicePropertyVolumeScalar,
@@ -122,6 +130,7 @@ bool maxDeviceHwVolume(unsigned deviceID) {
 }
 
 bool setDeviceRate(unsigned deviceID, double hz) {
+    if (deviceID == air::kDeviceId) return hz == 48000.0;   // the stream is always 48 kHz
     AudioObjectPropertyAddress a = {kAudioDevicePropertyNominalSampleRate,
                                     kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
     Float64 cur = 0; UInt32 sz = sizeof(cur);
@@ -143,6 +152,15 @@ bool OutputUnit::start(unsigned deviceID, Engine* engine, StereoRing* ring) {
     lastError.clear();
     for (int z = 0; z < NZONES; z++) bedDelay_[z].init(16384);   // > 300 ms of alignment
     for (int c = 0; c < kMaxCh; c++) { chanPeak[c].store(0.0f); chanHeat[c].store(0.0f); chanThermGain[c].store(1.0f); heatMs_[c] = 0; thermG_[c] = 1.0f; }
+
+    // the bed over Wi-Fi: no audio unit, a sender thread renders the same
+    // blocks and sends them to the Pi
+    if (deviceID == air::kDeviceId) {
+        activeChannels = air::kChannels;
+        if (!air::start(this, engine, &lastError)) return false;
+        running_.store(true);
+        return true;
+    }
 
     AudioComponentDescription desc = {kAudioUnitType_Output, kAudioUnitSubType_HALOutput,
                                       kAudioUnitManufacturer_Apple, 0, 0};
@@ -208,6 +226,7 @@ fail:
 }
 
 void OutputUnit::stop() {
+    air::stop();
     if (unit_) {
         AudioOutputUnitStop((AudioUnit)unit_);
         AudioUnitUninitialize((AudioUnit)unit_);

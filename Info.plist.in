@@ -12,8 +12,12 @@
   <key>LSMinimumSystemVersion</key><string>14.4</string>
   <key>NSHumanReadableCopyright</key><string>© 2026 Audio Visual Artifacts</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>AVA OS finds the AVA bed on your network and sends it sound.</string>
   <key>NSAudioCaptureUsageDescription</key>
   <string>AVA OS listens to your system audio to generate live vibroacoustic zone channels for the AVA bed.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>AVA OS shows what Spotify is playing and lets you play, pause and skip from the bed's controls.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>AVA OS listens to your audio interface or the Mac's microphone when live input is on, so you can feel and see what you play. Nothing is recorded.</string>
 </dict>

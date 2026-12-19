@@ -32,3 +32,6 @@ std::string pickFolderDialog(const char* title) {
 #else
 std::string pickFolderDialog(const char*) { return ""; }
 #endif
+// Create (the music model) is Apple Silicon only: nothing asks for this elsewhere
+std::string pickAudioFileDialog(const char*) { return ""; }
+std::string pickVideoFileDialog(const char*) { return ""; }   // videos are Mac only for now

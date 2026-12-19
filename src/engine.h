@@ -59,6 +59,11 @@ struct Params {
     // instruments (strings, piano, pads) come up to be felt, loud passages
     // and transients are left alone. 0 = off, 1 = strong
     std::atomic<float> lift{0.55f};
+    std::atomic<float> punch{0.0f};      // how hard the bed follows the beat: hits stand out, the space between them drops away (0 = level, as before)
+    std::atomic<float> club{0.0f};       // club: every kick in the music fires a short hard thump on the whole bed, the melodic movement steps back (0 = off)
+    std::atomic<float> clubSmooth{0.6f}; // club: 0 = short hard kicks, 1 = long soft swells that run into each other
+    std::atomic<float> clubLeadMs{-1.0f}; // club: below 0 = live, every pulse answers the hit it hears (default). 0 and up = beat lock: pulses start ahead so the peak lands that many ms before the beat
+    std::atomic<float> momentum{0.5f};   // how far the whole bed swells and eases with the music's momentum (0 = off)
     // Breath pacer: a slow, whole-body swell at a breathing rate. 0.1 Hz is
     // six breaths a minute, the resonant-breathing rate used in HRV /
     // anxiety work; the body tends to fall in with it. 0 = off.

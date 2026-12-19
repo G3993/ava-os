@@ -5,7 +5,40 @@
 #include <unistd.h>
 #include <vector>
 #include <cmath>
+#include <algorithm>
 #include "capture_tap.h"
+
+// The audio processes belonging to one app: its own and its helpers'
+// (bundle ids that start with `prefix`). Only apps that have opened sound
+// are in the Mac's list, so this is empty until the app first plays.
+static std::vector<unsigned> procsForBundle(const std::string& prefix) {
+    std::vector<unsigned> out;
+    AudioObjectPropertyAddress addr = {kAudioHardwarePropertyProcessObjectList,
+                                       kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    UInt32 sz = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, nullptr, &sz) != noErr || sz == 0) return out;
+    std::vector<AudioObjectID> ids(sz / sizeof(AudioObjectID));
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, nullptr, &sz, ids.data()) != noErr) return out;
+    ids.resize(sz / sizeof(AudioObjectID));
+    for (AudioObjectID id : ids) {
+        AudioObjectPropertyAddress ba = {kAudioProcessPropertyBundleID,
+                                         kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        CFStringRef bid = nullptr;
+        UInt32 bs = sizeof(bid);
+        if (AudioObjectGetPropertyData(id, &ba, 0, nullptr, &bs, &bid) != noErr || !bid) continue;
+        char buf[256] = {0};
+        if (CFStringGetCString(bid, buf, sizeof buf, kCFStringEncodingUTF8) &&
+            std::string(buf).compare(0, prefix.size(), prefix) == 0) out.push_back(id);
+        CFRelease(bid);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+bool SystemTap::targetChanged() {
+    if (onlyBundle.empty()) return false;
+    return procsForBundle(onlyBundle) != tapped_;
+}
 
 static OSStatus tapIOProc(AudioObjectID inDevice, const AudioTimeStamp*,
                           const AudioBufferList* inInputData, const AudioTimeStamp*,
@@ -40,6 +73,7 @@ static OSStatus tapIOProc(AudioObjectID inDevice, const AudioTimeStamp*,
         peak = std::max(peak, std::max(std::fabs(lr[i * 2]), std::fabs(lr[i * 2 + 1])));
     self->inputPeak.store(std::max(peak, self->inputPeak.load() * 0.9f));
 
+    self->histPush(lr.data(), frames);
     if (self->ring()) self->ring()->push(lr.data(), frames);
     return noErr;
 }
@@ -66,8 +100,29 @@ bool SystemTap::start(StereoRing* ring) {
             }
         }
 
-        CATapDescription* desc =
-            [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:excluded];
+        // told when an app opens or closes its sound, so a one-app tap can follow it
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            AudioObjectPropertyAddress la = {kAudioHardwarePropertyProcessObjectList,
+                                             kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+            SystemTap* me = this;   // the app's one tap, alive until exit
+            AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &la,
+                dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                ^(UInt32, const AudioObjectPropertyAddress*) { me->procsChanged.store(true); });
+        });
+
+        CATapDescription* desc = nil;
+        waiting.store(false);
+        if (!onlyBundle.empty()) {
+            tapped_ = procsForBundle(onlyBundle);
+            if (tapped_.empty()) { waiting.store(true); return false; }   // not an error: it just isn't playing yet
+            NSMutableArray<NSNumber*>* only = [NSMutableArray array];
+            for (unsigned id : tapped_) [only addObject:@(id)];
+            desc = [[CATapDescription alloc] initStereoMixdownOfProcesses:only];
+        } else {
+            tapped_.clear();
+            desc = [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:excluded];
+        }
         desc.name = @"AVASystemTap";
         desc.privateTap = YES;
         // Mute the source apps while tapped: the speakers then hear AVA OS's
@@ -117,6 +172,7 @@ bool SystemTap::start(StereoRing* ring) {
                 tapSampleRate = rate;
         }
 
+        if (hist.size() != (size_t)(40.0 * tapSampleRate) * 2) { hist.assign((size_t)(40.0 * tapSampleRate) * 2, 0.0f); histN.store(0); }
         AudioDeviceIOProcID procID = nullptr;
         err = AudioDeviceCreateIOProcID(aggID_, tapIOProc, this, &procID);
         if (err != noErr) {

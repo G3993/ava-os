@@ -51,6 +51,7 @@ set(AVA_COMMON_SRC
   src/analysis.cpp
   src/stem_player.cpp
   src/audio_in_common.cpp
+  src/magenta_src.cpp
   src/shaderhost.cpp)
 
 if(APPLE)
@@ -62,12 +63,16 @@ if(APPLE)
     ${AVA_ICON}
     ${AVA_FONT}
     src/audio_out.cpp
+    src/air_out.cpp
     src/capture_tap.mm
     src/audio_in.mm
     src/file_dialog.mm
     src/midi_in.mm
     src/midi_out.mm
-    src/mac_fullscreen.mm)
+    src/mac_fullscreen.mm
+    src/spotify_mac.mm
+    src/video_src.mm)
+  set_source_files_properties(src/spotify_mac.mm src/video_src.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
   target_compile_definitions(AVAOS PRIVATE GL_SILENCE_DEPRECATION
     AVA_ASSETS_DIR="${CMAKE_SOURCE_DIR}/assets")
   target_link_libraries(AVAOS PRIVATE imgui_lib
@@ -81,7 +86,10 @@ if(APPLE)
     "-framework OpenGL"
     "-framework Cocoa"
     "-framework IOKit"
-    "-framework CoreVideo")
+    "-framework CoreVideo"
+    "-framework CoreMedia"
+    "-framework QuartzCore"
+    "-framework CoreGraphics")
   set_target_properties(AVAOS PROPERTIES
     OUTPUT_NAME "AVA OS"
     MACOSX_BUNDLE_INFO_PLIST ${CMAKE_SOURCE_DIR}/Info.plist.in
@@ -91,6 +99,15 @@ if(APPLE)
   add_custom_command(TARGET AVAOS POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
       "${CMAKE_SOURCE_DIR}/shaders" "$<TARGET_BUNDLE_CONTENT_DIR:AVAOS>/Resources/shaders")
+  # Local builds are signed with a self-signed identity that stays the same from build to
+  # build ("AVA Dev", in its own keychain ~/Library/Keychains/ava-dev.keychain-db), so macOS
+  # keeps the microphone and system-audio permissions instead of asking again after every
+  # rebuild. Where that identity does not exist the build stays ad-hoc signed, as before.
+  set(AVA_SIGN_IDENTITY "AVA Dev" CACHE STRING "code signing identity for local builds")
+  set(AVA_SIGN_KEYCHAIN_PW "" CACHE STRING "password of that keychain, if it has to be unlocked first (kept in your own build cache, not in the repo)")
+  add_custom_command(TARGET AVAOS POST_BUILD
+    COMMAND /bin/sh -c "security unlock-keychain -p \"${AVA_SIGN_KEYCHAIN_PW}\" \"$HOME/Library/Keychains/ava-dev.keychain-db\" 2>/dev/null; codesign --force --deep --sign \"${AVA_SIGN_IDENTITY}\" \"$<TARGET_BUNDLE_DIR:AVAOS>\" 2>/dev/null || true"
+    VERBATIM)
 elseif(WIN32)
   enable_language(RC)
   add_executable(AVAOS

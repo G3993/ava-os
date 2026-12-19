@@ -48,7 +48,12 @@ public:
     GLuint outputTexture() const { return outTex_; }
     // copy the current output (renderW x renderH RGBA, GL row order) — for thumbnails
     bool readOutput(std::vector<unsigned char>& rgba) const;
-    bool active() const { return prog_ != 0; }
+    bool active() const { return prog_ != 0 || ext_; }
+    // a picture from outside (a video) instead of a shader: tex (tw x th, rows top first) fills the
+    // output and goes through the same look pass. Call every frame while no shader is loaded.
+    void showTexture(GLuint tex, int tw, int th);
+    void endExternal() { ext_ = false; }
+    bool external() const { return ext_; }
 
     // draw a texture as a fullscreen quad in the CURRENT GL context
     // (creates per-context VAO/program on first use)
@@ -56,6 +61,11 @@ public:
 
     std::string lastError;
     int renderW = 1280, renderH = 720;
+
+    // the look pass: every visual's picture goes through it on the way out, so
+    // it works for any shader without touching the shader
+    float gradeSat = 0.0f;             // 0 black and white .. 1 the visual's own colours
+    float gradeTint[3] = {1, 1, 1};    // the colour the black-and-white picture is printed in
 
 private:
     struct Target {
@@ -70,13 +80,17 @@ private:
     bool compile(const std::string& src);
     void destroyGL();
     void allocTargets();
+    void grade();                      // raw picture → output, through the look
+    bool ext_ = false;
 
     std::string libDir_;
     std::vector<ShaderEntry> entries_;
     int current_ = -1;
 
     GLuint prog_ = 0, vao_ = 0, vbo_ = 0;
-    GLuint outTex_ = 0, outFbo_ = 0;
+    GLuint outTex_ = 0, outFbo_ = 0;   // what everything shows: the picture after the look pass
+    GLuint rawTex_ = 0, rawFbo_ = 0;   // the picture as the shader drew it
+    GLuint gradeProg_ = 0;
     GLuint fftTex_ = 0, blackTex_ = 0;
     std::vector<Target> targets_;
     std::vector<Pass> passes_;

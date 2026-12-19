@@ -31,6 +31,13 @@ public:
     int deviceChannels = 0;
     // which interface inputs go to L and R (0-based; same channel = mono)
     std::atomic<int> chanL{0}, chanR{0};
+    std::atomic<float> gateThresh{0.05f};   // 0 = gate off;   // below ~500 Hz, a level this high always opens the gate (-26 dB)
+    std::atomic<float> humHz{0.0f};       // mains hum removal: 60 or 50 notches that note and its first overtones out of the line; 0 = off
+    std::atomic<float> humDbg[8];         // how much of the line sits at 50, 60, 100, 120, 180, 240 Hz, and at 75 and 90 for comparison (rms)
+    std::atomic<float> chRmsDbg[16];      // every input of the device (rms over the same second), to find which one the music is on
+    std::atomic<float> totalDbg{0};       // the whole line (rms), over the same second
+    std::atomic<float> gateOpen{0};   // the noise gate, 0 shut .. 1 open
+    std::atomic<float> rawPeakDbg{0}, lowPeakDbg{0}, floorDbg{0}, openAtDbg{0};   // the interface's own level, whole band and below ~500 Hz
     std::atomic<float> gain{1.0f};
     std::atomic<float> peak{0.0f};   // post-gain, post-guard: what the engine sees
     std::atomic<long>  cbCount{0};   // diagnostics: input callbacks seen, last AudioUnitRender status
@@ -49,6 +56,10 @@ public:
     std::atomic<float> autoTrim{1.0f};
     std::atomic<float> clipHold{0.0f};
     float trim_ = 1.0f, trimTarget_ = 1.0f, hotSec_ = 0, coolSec_ = 0;
+    double chSq_[16] = {}; int followSec_ = 0;
+    double gz1_[8] = {}, gz2_[8] = {}, gzSq_ = 0; int gzN_ = 0;   // one-second tone detectors on the raw line
+    float nHz_ = -1.0f, nb0_[4] = {}, nb1_[4] = {}, nb2_[4] = {}, na1_[4] = {}, na2_[4] = {}, nz_[2][4][2] = {};   // hum notches
+    float gateG_ = 0.0f, gateHold_ = 0.0f, gateLp1_ = 0.0f, gateLp2_ = 0.0f, gateSlow_ = 0.0f, gateFloor_ = 0.0125f, gateWarm_ = 0.0f, gateCap_ = -1.0f, dbgRaw_ = 0.0f, dbgLow_ = 0.0f;   // noise gate: an idle line (hiss, hum) is silence
     // limiter after GAIN and the guard: instant attack, 100 ms release, so
     // turning GAIN up can never clip — peaks are held at limitCeil (linear).
     // limitRed = reduction in dB right now (UI); hotPeak = loudest post-GAIN

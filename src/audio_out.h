@@ -6,6 +6,7 @@
 // Devices with fewer channels get a truncated map (stereo-only devices can
 // optionally monitor the vibration bus mixed into L/R).
 #pragma once
+#include <cstdio>
 #include <atomic>
 #include <string>
 #include <vector>
@@ -15,6 +16,8 @@
 #include "bed_input.h"
 #include "dsp.h"
 #include "mic_fx.h"
+#include "stem_rec.h"
+#include "live_jam.h"
 
 struct OutDevice {
     unsigned id;
@@ -59,7 +62,18 @@ public:
     // alone (bypasses zone routing) so an unknown amp/transducer can be
     // located by feel. <0 = idle. Cleared by the audio thread when done.
     std::atomic<int> pingChan{-1};
-    void ping(int c) { pingLeft_.store(43200); pingChan.store(c); }
+    // remote tones (the phone app): a steady sine on a device channel for a
+    // while. Calling again on a sounding channel extends it without a click.
+    std::atomic<int> toneLeft[kMaxCh] = {};
+    std::atomic<float> toneHz[kMaxCh] = {};
+    float tonePh_[kMaxCh] = {0}, toneEnv_[kMaxCh] = {0};
+    void tone(int c, float seconds, float hz) {
+        if (c < 0 || c >= kMaxCh) return;
+        toneHz[c].store(hz < 10.0f ? 10.0f : hz > 400.0f ? 400.0f : hz);
+        toneLeft[c].store((int)((seconds < 0.05f ? 0.05f : seconds > 60.0f ? 60.0f : seconds) * 48000.0f));
+    }
+    void stopTones() { for (int c = 0; c < kMaxCh; c++) if (toneLeft[c].load() > 1440) toneLeft[c].store(1440); }
+    void ping(int c) { pingLeft_.store(43200); pingChan.store(c); fprintf(stderr, "[ping] device channel %d of %d\n", c + 1, activeChannels); }
     // optional second stereo ring (live input from the interface); summed
     // with the tap before the engine. Set by the app, may be null.
     StereoRing* inRing = nullptr;
@@ -69,6 +83,24 @@ public:
     // optional live bed input (a DAW over a multichannel device): while it
     // runs, its channels 1-2 are the music and 3-7 the zones it owns
     BedInput* bed = nullptr;
+    // optional generated source (Magenta): while genRead returns true its
+    // stereo is the music in place of the tap, and the live engine makes every
+    // zone from it. Called on the audio thread; must never block.
+    bool (*genRead)(void* ctx, float* L, float* R, int n) = nullptr;
+    void* genCtx = nullptr;
+    std::atomic<bool> genLive{false};   // last block came from the generated source
+    // optional, with a generated source (Create): loops of what it played are added to the room,
+    // and it can be sent to a cue pair (headphones) instead of the room. The mic is kept there too.
+    LiveJam* jam = nullptr;
+    std::atomic<int> cueChanL{-1};      // the cue pair's first device channel (-1 = none)
+    const float* cueL_ = nullptr;       // this block's cue signal (audio thread)
+    const float* cueR_ = nullptr;
+    // optional recorder: while it is on, the music and the five zones of every
+    // authored / generated block are written out as a stem set
+    StemRecorder* rec = nullptr;
+    // the generated music's body mix: how much each zone gets (eased on the audio thread)
+    std::atomic<float> genZone[NZONES]{{1.f}, {1.f}, {1.f}, {1.f}, {1.f}};
+    float genZoneNow_[NZONES] = {1, 1, 1, 1, 1};
     // when authored zones (stems / DAW) and engine zones share the bed, the
     // authored ones are held back by the engine's look-ahead so all align
     dsp::DelayLine bedDelay_[NZONES];
@@ -93,6 +125,7 @@ public:
     std::atomic<int> pingLeft_{0}; // samples remaining (audio thread owned)
     float pingPhase_ = 0;
     float circPhase_ = 0;   // circle bed: orbit angle
+    float circBal_ = 0.5f;   // circle, SPATIAL: where the stereo image leans (0 right .. 1 left), smoothed
     // thermal guard state per device channel (zone channels only): running
     // mean-square (~45 s) and the gain currently applied. chanHeat = fraction
     // of the RMS budget (1.0 = at the limit) for the health monitor.
@@ -104,6 +137,19 @@ public:
     // instant attack to a 0.98 ceiling, 150 ms release. chanLimRed = gain
     // reduction currently applied (0 = none, 0.5 = -6 dB) for the health monitor.
     std::atomic<float> chanLimRed[kMaxCh] = {};
+    float clubHp_ = 0, clubLp1_ = 0, clubLp2_ = 0, clubFast_ = 0, clubSlow_ = 0, clubMax_ = 0, thPh_ = 0, thVel_ = 0;   // club: kick detector + thump voice
+    int clubRefr_ = 0, thT_ = -1; float thEnv_ = 0, thFrom_ = 0, clubFol_ = 0;
+    // club beat lock: once the kicks keep a steady tempo, pulses are started ahead of each beat so their peak lands on it
+    long long clubClk_ = 0, clubBeat_ = 0, clubLastHit_ = 0; float clubP_ = 0, thAtk_ = 0.02f, clubVel_ = 0.8f; int clubConf_ = 0; bool clubFired_ = false;
+    std::atomic<float> clubBpm{0};         // the tempo locked to (0 = not locked)
+    const float* keyL_ = nullptr; const float* keyR_ = nullptr;   // what the engine hears (tap + live input), for the detectors in the mixer
+    std::atomic<int> clubHits{0};          // kicks caught so far
+    std::atomic<float> clubNow{0};         // the thump's level right now, for the screen
+    float punFast_ = 0, punSlow_ = 0, punG_ = 1;   // punch: the bed's own level, now against its last couple of seconds
+    std::atomic<float> punchNow{1};
+    float momFast_ = 0, momSlow_ = 0, momM_ = 0;   // momentum: the music's energy lately against its longer run
+    float momQuiet_ = 9.0f, momWarm_ = 0.0f;   // seconds of silence so far; seconds left of settling after the music comes back
+    std::atomic<float> momentumNow{0};            // -1 easing .. +1 building (UI)
     float limG_[kMaxCh] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
 
 private:

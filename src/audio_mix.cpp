@@ -18,11 +18,49 @@ void mixOutputBlock(OutputUnit* self, Engine* eng, const float* L, const float* 
     // (an authored stem set brings its own music track: that always plays)
     const bool takeOver = (self->tapMutesSource && eng->params.takeOver.load() != 0)
                           || (self->player && self->player->active())
-                          || (self->bed && self->bed->running());
+                          || (self->bed && self->bed->running())
+                          || self->genLive.load(std::memory_order_relaxed);
     // transport: paused = the bed is still, the music keeps playing
-    const float vibG = eng->params.vibOn.load() ? 1.0f : 0.0f;
+    // momentum, over everything: when the music is building (its energy over the
+    // last second or two stands above its longer run) the whole bed leans in a
+    // little; when it is easing off, the bed backs away. Slow and small: at most
+    // a few tenths either way.
+    const float* kL = self->keyL_ ? self->keyL_ : L; const float* kR = self->keyR_ ? self->keyR_ : R;   // the music as the engine hears it, live input included
+    float momGain = 1.0f;
+    {
+        double e = 0;
+        for (int i = 0; i < n; i++) e += (double)kL[i] * kL[i] + (double)kR[i] * kR[i];
+        const float eb = (float)(e / std::max(1, n)), dt = (float)n / 48000.0f;
+        // silence is not "easing off", and a track starting is not "building": while
+        // nothing plays the measure holds still and the lean eases back to neutral,
+        // and for the first seconds of music the long run keeps pace with the short one
+        const bool quiet = eb < 1e-7f;
+        if (quiet) self->momQuiet_ += dt;
+        else {
+            if (self->momQuiet_ > 1.0f) { self->momWarm_ = 4.0f; self->momFast_ = self->momSlow_ = eb; }
+            self->momQuiet_ = 0.0f;
+            self->momWarm_ = std::max(0.0f, self->momWarm_ - dt);
+            self->momFast_ += (eb - self->momFast_) * std::min(1.0f, dt / 1.5f);
+            self->momSlow_ += (eb - self->momSlow_) * std::min(1.0f, dt / (self->momWarm_ > 0.0f ? 1.5f : 10.0f));
+        }
+        float m = quiet ? 0.0f : 0.5f * std::log2((self->momFast_ + 1e-7f) / (self->momSlow_ + 1e-7f));   // +1 = four times the energy
+        m = std::max(-1.0f, std::min(1.0f, m));
+        self->momM_ += (m - self->momM_) * std::min(1.0f, dt / 1.0f);
+        self->momentumNow.store(self->momM_, std::memory_order_relaxed);
+        momGain = 1.0f + 0.35f * std::min(1.0f, std::max(0.0f, eng->params.momentum.load())) * self->momM_;
+    }
+    const float vibG = eng->params.vibOn.load() ? momGain : 0.0f;
+    const float clubAmt = std::min(1.0f, std::max(0.0f, eng->params.club.load()));
+    const float clubSm = std::min(1.0f, std::max(0.0f, eng->params.clubSmooth.load()));
+    const float clubAtk = 0.008f + 0.12f * clubSm, clubDec = 0.12f + 0.55f * clubSm;   // rise 8 -> 128 ms, fall 120 -> 670 ms
+    const float clubSweep = 38.0f * (1.0f - clubSm) * (1.0f - clubSm);   // the kick-drum pitch drop: gone as Smooth comes up
+    const float clubLead = 0.001f * std::min(250.0f, std::max(-1.0f, eng->params.clubLeadMs.load()));
+    const float punchAmt = std::min(1.0f, std::max(0.0f, eng->params.punch.load()));
     const float* monL = self->monL_;
     const float* monR = self->monR_;
+    const float* cueL = self->cueL_;
+    const float* cueR = self->cueR_;
+    const int cueC = self->cueChanL.load(std::memory_order_relaxed);
 
     // Routing: music pair + surround pair + per-zone channels, all on the
     // chosen device. On a plain stereo device (≤2ch) fall back to a vibration
@@ -62,6 +100,15 @@ void mixOutputBlock(OutputUnit* self, Engine* eng, const float* L, const float* 
     // (HEART+HEAD), each on four quadrants; the orbit leans the level round them
     const bool circle = eng->params.bedType.load() == 1 && ch > 2;
     int cc[8]; float cg[8];
+    // per device channel: the inner and the outer layer's send. Transducers that
+    // share a channel (a pair on one amp channel) are one send, not a sum.
+    // The bed has two halves as well as two layers: half A is the top and left
+    // quarters, half B the right and bottom ones (the 4-channel map: Ch1 outer A,
+    // Ch2 inner A, Ch3 inner B, Ch4 outer B). Sends: [inner A, outer A, inner B, outer B].
+    float cSend[OutputUnit::kMaxCh][4] = {{0}};
+    bool cUsed[OutputUnit::kMaxCh] = {false};
+    const int circMode = eng->params.engineMode.load();
+    float sideG[2] = {1.0f, 1.0f};
     if (circle) {
         float depth = eng->params.circOrbitDepth.load();
         self->circPhase_ += 6.2831853f * eng->params.circOrbitHz.load() * (float)n / 48000.0f;
@@ -70,6 +117,24 @@ void mixOutputBlock(OutputUnit* self, Engine* eng, const float* L, const float* 
             cc[k] = eng->params.circChan[k].load();
             float lean = 0.5f + 0.5f * std::cos(self->circPhase_ - 1.5707963f * (float)(k & 3));
             cg[k] = eng->params.circTrim[k].load() * (1.0f - depth * (1.0f - lean));
+        }
+        for (int k = 0; k < 8; k++)
+            if (cc[k] >= 0 && cc[k] < ch && cc[k] < OutputUnit::kMaxCh) {
+                const int q4 = k & 3, half = (q4 == 0 || q4 == 3) ? 0 : 1;      // top, left = A · right, bottom = B
+                float& g = cSend[cc[k]][half * 2 + (k < 4 ? 0 : 1)];
+                if (cg[k] > g) g = cg[k];
+                cUsed[cc[k]] = true;
+            }
+        if (circMode == 4) {
+            // SPATIAL: the halves follow the stereo image. Where the music leans,
+            // that half of the bed carries more of it (equal power, slowly).
+            double eL = 1e-9, eR = 1e-9;
+            for (int i = 0; i < n; i++) { eL += (double)L[i] * L[i]; eR += (double)R[i] * R[i]; }
+            float bal = (float)(eL / (eL + eR));                                    // 0.5 = centred
+            if (eL + eR < 1e-6) bal = 0.5f;
+            self->circBal_ += (bal - self->circBal_) * std::min(1.0f, (float)n / (0.25f * 48000.0f));
+            float b = 0.5f + (self->circBal_ - 0.5f) * 1.6f; b = std::min(0.92f, std::max(0.08f, b));
+            sideG[0] = std::sqrt(2.0f * b); sideG[1] = std::sqrt(2.0f * (1.0f - b));
         }
         for (int z = 0; z < NZONES; z++) { zc[z] = -1; zc2[z] = -1; }   // the octagon's rings are not wired on this bed
     }
@@ -135,6 +200,11 @@ void mixOutputBlock(OutputUnit* self, Engine* eng, const float* L, const float* 
             f[musicL] += vol * musicG * L[i];
             if (musicL + 1 < ch) f[musicL + 1] += vol * musicG * R[i];
         }
+        // the cue pair (headphones): the generated music before it reaches the room, at its own level
+        if (cueL && cueC >= 0 && cueC < ch) {
+            f[cueC] += cueL[i];
+            if (cueC + 1 < ch) f[cueC + 1] += cueR[i];
+        }
         if (monoMask) {   // single speakers (a TS cable in a headphone jack): music summed to mono
             float mono = vol * musicG * 0.5f * (L[i] + R[i]);
             for (int c = 0; c < ch && c < 32; c++) if (monoMask & (1 << c)) f[c] += mono;
@@ -149,8 +219,135 @@ void mixOutputBlock(OutputUnit* self, Engine* eng, const float* L, const float* 
         if (circle) {
             float in = vibG * (zt[FEET] * vib[FEET][i] + zt[ROOT] * vib[ROOT][i] + zt[BELLY] * vib[BELLY][i]);
             float out = vibG * (zt[HEART] * vib[HEART][i] + zt[HEAD] * vib[HEAD][i]);
-            for (int k = 0; k < 8; k++)
-                if (cc[k] >= 0 && cc[k] < ch) f[cc[k]] += vol * cg[k] * (k < 4 ? in : out);
+            // club: bump, bump, bump. The music's kick band (35-130 Hz) is watched for
+            // hits: a sudden rise over its own last third of a second. Each hit fires
+            // a short hard thump (a sine falling 80 -> 45 Hz, ~90 ms) on the whole bed,
+            // the bass line rides under it, and the melodic movement steps back.
+            float clubAdd = 0.0f, clubLayer = 1.0f;
+            if (clubAmt > 0.001f) {
+                const float cm = 0.5f * (kL[i] + kR[i]);
+                self->clubHp_ += (cm - self->clubHp_) * 0.0046f;
+                const float hp = cm - self->clubHp_;
+                self->clubLp1_ += (hp - self->clubLp1_) * 0.0169f; self->clubLp2_ += (self->clubLp1_ - self->clubLp2_) * 0.0169f;
+                const float b = self->clubLp2_, ab = std::fabs(b);
+                self->clubFast_ += (ab - self->clubFast_) * (ab > self->clubFast_ ? 0.0104f : 0.00035f);   // 2 ms up, 60 ms down
+                self->clubSlow_ += (self->clubFast_ - self->clubSlow_) * 0.00007f;                          // 300 ms
+                self->clubMax_ = std::max(self->clubFast_, self->clubMax_ * 0.999996f);                      // the loudest lately (~5 s)
+                // a pulse starts: the phase and level carry on from wherever they are, so it never clicks
+                auto fire = [&](float vel, float atk) { self->thT_ = 0; self->thFrom_ = self->thEnv_; self->thVel_ = vel; self->thAtk_ = atk; };
+                self->clubClk_++;
+                const bool predict = clubLead >= 0.0f;
+                const bool locked = predict && self->clubConf_ >= 3 && self->clubP_ > 0.0f;
+                bool hit = false;
+                if (self->clubRefr_ > 0) self->clubRefr_--;
+                else if (self->clubFast_ > 0.006f && self->clubFast_ > 1.5f * self->clubSlow_ && self->clubFast_ > 0.3f * self->clubMax_) {   // a real hit, not the room's murmur
+                    hit = true; self->clubRefr_ = 7200;                                                      // 150 ms: no double hits
+                    self->clubHits.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (hit) {
+                    const float vel = std::min(1.0f, std::max(0.3f, 1.4f * self->clubFast_ / self->clubMax_));   // a soft hit is a soft pulse, a hard one hard
+                    if (locked) {
+                        // on the beat (within an eighth of it): confirm, and nudge the tempo. Anything else is off-beat bass: ignored.
+                        const float err = (float)(self->clubClk_ - self->clubBeat_) - self->clubP_;
+                        if (std::fabs(err) < 0.125f * self->clubP_) {
+                            self->clubP_ += 0.15f * err; self->clubBeat_ = self->clubClk_; self->clubFired_ = false;
+                            self->clubConf_ = std::min(8, self->clubConf_ + 1);
+                            self->clubVel_ += 0.3f * (vel - self->clubVel_);
+                        }
+                    } else {
+                        const float iv = (float)(self->clubClk_ - self->clubLastHit_);
+                        bool onBeat = true;
+                        if (self->clubConf_ >= 3 && self->clubP_ > 0.0f) {
+                            // the tempo is known: a hit one or two beats after the last is on the beat.
+                            // One in between (a bass note, a ghost kick) only gets a light touch, so
+                            // nothing lands as a random hard knock.
+                            const float r = iv / self->clubP_, k = std::round(r);
+                            if (k >= 1.0f && k <= 2.0f && std::fabs(r - k) < 0.12f) {
+                                self->clubP_ += 0.2f * (iv / k - self->clubP_); self->clubConf_ = std::min(8, self->clubConf_ + 1);
+                                self->clubLastHit_ = self->clubClk_;
+                            } else if (r > 2.3f) { self->clubConf_ = 0; self->clubLastHit_ = self->clubClk_; }   // the beat is gone: listen afresh
+                            else onBeat = false;
+                        } else {
+                            if (iv > 0.3f * 48000.0f && iv < 0.75f * 48000.0f) {                                // 80 to 200 beats a minute
+                                if (self->clubP_ > 0.0f && std::fabs(iv - self->clubP_) < 0.1f * self->clubP_) { self->clubP_ += 0.3f * (iv - self->clubP_); self->clubConf_++; }
+                                else { self->clubP_ = iv; self->clubConf_ = 1; }
+                            } else if (iv >= 0.75f * 48000.0f) self->clubConf_ = 0;
+                            self->clubLastHit_ = self->clubClk_;
+                        }
+                        self->clubBeat_ = self->clubClk_; self->clubFired_ = false;
+                        if (onBeat) self->clubVel_ += 0.6f * (vel - self->clubVel_);                          // strength moves smoothly from beat to beat
+                        if (onBeat || 0.4f * vel > self->thEnv_)                                              // a light touch never cuts a pulse still ringing
+                            fire(onBeat ? self->clubVel_ : 0.4f * vel, std::min(clubAtk, onBeat ? 0.035f : 0.06f));   // live: answer the hit at once, eased in
+                    }
+                }
+                if (predict && self->clubConf_ >= 3 && self->clubP_ > 0.0f) {
+                    const float next = (float)(self->clubClk_ - self->clubBeat_) - self->clubP_;               // < 0: the next beat is still ahead
+                    const float lead = std::min(0.45f * self->clubP_, (clubAtk + clubLead) * 48000.0f);
+                    if (!self->clubFired_ && next >= -lead) { fire(self->clubVel_, clubAtk); self->clubFired_ = true; }
+                    if (next > 0.125f * self->clubP_) {                                                        // the beat passed with no kick: keep time, trust it a little less
+                        self->clubBeat_ += (long long)self->clubP_; self->clubFired_ = false;
+                        if (--self->clubConf_ < 2) { self->clubConf_ = 0; self->clubLastHit_ = self->clubClk_ - 48000; }
+                    }
+                }
+                // the thump: soft or hard by the Smooth control (rise 8 -> 128 ms, fall
+                // 120 -> 670 ms, starting note 80 -> 50 Hz settling at 42).
+                float sweep = 0.0f;
+                if (self->thT_ >= 0) {
+                    const float t = self->thT_ / 48000.0f;
+                    // ease in, ease out: an S-curve up from wherever the bed was, an S-curve back down to still
+                    const float atk = self->thAtk_;
+                    if (t < atk) self->thEnv_ = self->thFrom_ + (self->thVel_ - self->thFrom_) * 0.5f * (1.0f - std::cos(3.14159265f * t / atk));
+                    else if (t < atk + clubDec) self->thEnv_ = self->thVel_ * 0.5f * (1.0f + std::cos(3.14159265f * (t - atk) / clubDec));
+                    else self->thEnv_ = 0.0f;
+                    sweep = clubSweep * std::exp(-t / 0.04f);
+                    if (++self->thT_ > 96000 || t >= atk + clubDec) { self->thT_ = -1; self->thEnv_ = 0.0f; }
+                }
+                // live: under the pulses the bed also rides the bass itself. How far the
+                // kick band stands above a quarter of its recent loudest sets the level,
+                // so a bass note, a roll or a build is felt as it happens, and a gap in
+                // the music is a gap on the bed. The room's murmur moves nothing.
+                {
+                    const float want = self->clubFast_ > 0.006f ? std::min(1.0f, std::max(0.0f, (self->clubFast_ / std::max(self->clubMax_, 1e-4f) - 0.25f) / 0.75f)) : 0.0f;
+                    self->clubFol_ += (want - self->clubFol_) * (want > self->clubFol_ ? 0.0014f : 0.00017f);   // 15 ms up, 120 ms down
+                }
+                const float amp = std::max(self->thEnv_, 0.6f * self->clubFol_);
+                self->thPh_ += 6.2831853f * (42.0f + sweep) / 48000.0f;
+                if (self->thPh_ > 6.2831853f) self->thPh_ -= 6.2831853f;
+                const float th = amp * std::sin(self->thPh_);
+                // the melodic movement only speaks inside the pulses
+                const float hitEnv = std::min(1.0f, amp);
+                clubLayer = (1.0f - clubAmt) + clubAmt * 0.5f * hitEnv;
+                clubAdd = clubAmt * 0.95f * th;
+                in *= clubLayer; out *= clubLayer;
+            }
+            // punch: the bed follows the beat. Its level right now is weighed against
+            // its own last couple of seconds: a hit stands above that and is pushed
+            // up a little, the space between hits falls below it and drops away.
+            float pg = 1.0f;
+            if (punchAmt > 0.001f) {
+                const float lev = std::fabs(in) + std::fabs(out);
+                self->punFast_ += (lev - self->punFast_) * (lev > self->punFast_ ? 0.0069f : 0.00023f);   // 3 ms up, 90 ms down
+                self->punSlow_ += (self->punFast_ - self->punSlow_) * 0.0000104f;                          // 2 s
+                const float r = (self->punFast_ + 1e-5f) / (self->punSlow_ + 1e-5f);
+                const float want = std::min(1.5f, std::max(0.12f, std::pow(r, 1.6f * punchAmt)));
+                self->punG_ += (want - self->punG_) * 0.0042f;                                               // 5 ms
+                pg = self->punG_;
+                in *= pg; out *= pg;
+            }
+            float s4[4] = {in * sideG[0], out * sideG[0], in * sideG[1], out * sideG[1]};
+            if (circMode == 3) {
+                // STEREO: the song's left on half A, its right on half B, on both
+                // layers (the engine puts left on HEAD + BELLY, right on HEART + ROOT,
+                // and the centre on the side chosen)
+                const int sc = eng->params.stereoCenter.load();
+                float l = zt[HEAD] * vib[HEAD][i] + zt[BELLY] * vib[BELLY][i], r = zt[HEART] * vib[HEART][i] + zt[ROOT] * vib[ROOT][i];
+                (sc == 0 ? l : r) += zt[FEET] * vib[FEET][i];
+                l *= clubLayer; r *= clubLayer;
+                s4[0] = vibG * pg * l; s4[1] = vibG * pg * 0.85f * l; s4[2] = vibG * pg * r; s4[3] = vibG * pg * 0.85f * r;
+            }
+            if (clubAdd != 0.0f) for (int k = 0; k < 4; k++) s4[k] += vibG * clubAdd;
+            for (int c = 0; c < ch && c < OutputUnit::kMaxCh; c++)
+                if (cUsed[c]) f[c] += vol * (cSend[c][0] * s4[0] + cSend[c][1] * s4[1] + cSend[c][2] * s4[2] + cSend[c][3] * s4[3]);
         }
         for (int z = 0; z < NZONES; z++) {
             if (zc[z] >= 0 && zc[z] < ch) f[zc[z]] += vol * vibG * zt[z] * vib[z][i];
@@ -158,6 +355,9 @@ void mixOutputBlock(OutputUnit* self, Engine* eng, const float* L, const float* 
             if (zc2[z] >= 0 && zc2[z] < ch) f[zc2[z]] += vol * vibG * zt[z] * (vR[z] ? vR[z][i] : vib[z][i]);
         }
     }
+    self->clubNow.store(self->thEnv_, std::memory_order_relaxed);
+    self->clubBpm.store(self->clubConf_ >= 3 && self->clubP_ > 0.0f ? 60.0f * 48000.0f / self->clubP_ : 0.0f, std::memory_order_relaxed);
+    self->punchNow.store(self->punG_, std::memory_order_relaxed);
     // thermal guard on zone channels: integrate output power over ~45 s and,
     // past the RMS budget, ease the channel down (2 s slew) until it cools
     {
@@ -207,6 +407,26 @@ void mixOutputBlock(OutputUnit* self, Engine* eng, const float* L, const float* 
             self->pingChan.store(-1, std::memory_order_relaxed);
         }
     }
+    // remote tones: one steady sine per device channel, eased in and out
+    for (int c = 0; c < ch && c < OutputUnit::kMaxCh; c++) {
+        int left = self->toneLeft[c].load(std::memory_order_relaxed);
+        float env = self->toneEnv_[c];
+        if (left <= 0 && env < 1e-4f) { self->toneEnv_[c] = 0; continue; }
+        const float w = 2.0f * 3.14159265f * self->toneHz[c].load(std::memory_order_relaxed) / 48000.0f;
+        float ph = self->tonePh_[c];
+        const int start = left;
+        for (int i = 0; i < n; i++) {
+            const float target = left > 0 ? std::min(1.0f, left / 1440.0f) : 0.0f;
+            env += (target - env) * 0.004f;
+            dst[(size_t)i * ch + c] += 0.6f * env * std::sin(ph);
+            ph += w; if (ph > 6.2831853f) ph -= 6.2831853f;
+            if (left > 0) left--;
+        }
+        self->tonePh_[c] = ph; self->toneEnv_[c] = env;
+        // a new tone() call during this block wins over our countdown
+        int expect = start;
+        self->toneLeft[c].compare_exchange_strong(expect, left, std::memory_order_relaxed);
+    }
     // peak limiter on every device channel: whatever stacked up above (hot
     // music send, six zone normaliser gain, pads on top of the chain, a
     // feedback loop through the interface) leaves here below full scale
@@ -248,6 +468,8 @@ void renderOutputBlock(OutputUnit* self, Engine* eng, float* dst, int n, int ch,
     }
     self->ring()->pop(L.data(), R.data(), n);
     self->monL_ = self->monR_ = nullptr;
+    self->cueL_ = self->cueR_ = nullptr;
+    const float* feelL = nullptr; const float* feelR = nullptr;   // the live input after its effects and level
     // what the speakers get: the tap alone (a heard input is added in the
     // mixer, undelayed, via monL_/monR_)
     static thread_local std::vector<float> mL, mR;
@@ -259,6 +481,7 @@ void renderOutputBlock(OutputUnit* self, Engine* eng, float* dst, int n, int ch,
         static thread_local std::vector<float> iL, iR;
         iL.assign(n, 0.0f); iR.assign(n, 0.0f);
         if (avail >= n) ir->pop(iL.data(), iR.data(), n);
+        if (self->jam) self->jam->pushMic(iL.data(), iR.data(), n);   // as it came: its pitch is read from this
         // effects run on silence too, so echo and reverb tails ring out
         self->micFx.process(iL.data(), iR.data(), n);
         // MIC level, ramped across the block so moving it never clicks
@@ -270,6 +493,7 @@ void renderOutputBlock(OutputUnit* self, Engine* eng, float* dst, int n, int ch,
         }
         self->micG_ = mic1;
         if (self->inToSpeakers.load()) { self->monL_ = iL.data(); self->monR_ = iR.data(); }
+        feelL = iL.data(); feelR = iR.data();
     }
     // authored content owns the bed: a live DAW feed first, else a stem set.
     // Its music replaces the tap; zones it brings replace the engine's; zones
@@ -296,7 +520,27 @@ void renderOutputBlock(OutputUnit* self, Engine* eng, float* dst, int n, int ch,
                 have = true;
             }
         }
+        // a generated source brings the music and no zones: the engine fills them all
+        bool gen = false;
+        if (!have && self->genRead && self->genRead(self->genCtx, mL.data(), mR.data(), n)) have = gen = true;
+        self->genLive.store(gen, std::memory_order_relaxed);
+        if (gen && self->jam) {
+            // loops join the room, and the model leaves it while it is only being cued in headphones
+            static thread_local std::vector<float> cL, cR;
+            cL.resize(n); cR.resize(n);
+            self->jam->process(mL.data(), mR.data(), n, cL.data(), cR.data());
+            self->cueL_ = cL.data(); self->cueR_ = cR.data();
+        }
         if (have) {
+            // the generated music replaces the tap, which the live input was added to: so that a voice
+            // or an instrument is still felt on the bed while the model plays, it joins the music here
+            // (the engine's input only: what is heard of it goes straight to the speakers, undelayed)
+            if (gen && feelL && self->jam && self->jam->micFeel.load(std::memory_order_relaxed)) {
+                static thread_local std::vector<float> eL, eR;
+                eL.resize(n); eR.resize(n);
+                for (int i = 0; i < n; i++) { eL[i] = mL[i] + feelL[i]; eR[i] = mR[i] + feelR[i]; }
+                eng->process(eL.data(), eR.data(), vibPtr, n);
+            } else
             eng->process(mL.data(), mR.data(), vibPtr, n);   // analysis + visuals, and the engine zones
             bool anyLive = false;
             for (int z = 0; z < NZONES; z++) if (!authored[z]) anyLive = true;
@@ -319,7 +563,27 @@ void renderOutputBlock(OutputUnit* self, Engine* eng, float* dst, int n, int ch,
                     outZ[z] = vibPtr[z]; vibR[z] = eng->rightOut(z);
                 }
             }
+            if (gen) {                      // the body mix of the generated music, eased so a mute never clicks
+                static thread_local std::vector<float> rb[NZONES];
+                for (int z = 0; z < NZONES; z++) {
+                    const float tg = self->genZone[z].load();
+                    float g = self->genZoneNow_[z];
+                    if (tg == 1.0f && std::fabs(g - 1.0f) < 1e-4f) { self->genZoneNow_[z] = 1.0f; continue; }
+                    const float* r = vibR[z];
+                    if (r) rb[z].resize(n);
+                    for (int i = 0; i < n; i++) {
+                        g += (tg - g) * 0.0007f;                 // about 30 ms
+                        outZ[z][i] *= g;
+                        if (r) rb[z][i] = r[i] * g;
+                    }
+                    if (r) vibR[z] = rb[z].data();
+                    self->genZoneNow_[z] = g;
+                }
+            }
+            // the set as it stands here: music and zones in step, before trims, echo and master
+            if (self->rec && gen) self->rec->push(mL.data(), mR.data(), outZ, n);
             self->micFx.bodyEcho(outZ, vibR, n);
+            self->keyL_ = self->keyR_ = nullptr;
             mixOutputBlock(self, eng, mL.data(), mR.data(), outZ, vibR, dst, n, ch);
             return;
         }
@@ -330,5 +594,6 @@ void renderOutputBlock(OutputUnit* self, Engine* eng, float* dst, int n, int ch,
     const float* vibR[NZONES];
     for (int z = 0; z < NZONES; z++) vibR[z] = eng->rightOut(z);
     self->micFx.bodyEcho(vibPtr, vibR, n);
+    self->keyL_ = L.data(); self->keyR_ = R.data();
     mixOutputBlock(self, eng, mL.data(), mR.data(), vibPtr, vibR, dst, n, ch);
 }
