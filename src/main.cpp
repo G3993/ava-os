@@ -17,6 +17,10 @@
 #include <thread>
 #include <mutex>
 #include <chrono>
+#if defined(__APPLE__) && defined(__arm64__)
+#include <future>
+#include <nlohmann/json.hpp>
+#endif
 #include <csignal>
 #ifndef _WIN32
 #include <sys/stat.h>
@@ -65,7 +69,7 @@ static StereoRing gRing;
 static StemPlayer gPlayer;      // authored multichannel sets (stems) played straight to the bed
 static BedInput gBed;           // live set from a DAW over a multichannel device
 static std::string gBedMsg;
-static MagentaSrc gMagenta;     // Magenta RealTime 2 writing the music inside the app (Artifact > Create)
+static MagentaSrc gMagenta;     // Magenta RealTime 2 or 3 (Artifact > Create)
 static LiveJam gJam;            // Create, playing along: the mic kept for its pitch and phrases, loops, the cue pair
 static StemRecorder gRec;       // Create > record: the music and the five zones, as a set for Play
 static std::string gPlayerMsg;  // last load result for the Play tab
@@ -354,7 +358,7 @@ static unsigned pickMic() {
 }
 static void startAudio();
 static std::atomic<int> gRemoteMicWant{-1};   // the remote asks for the mic (1) or the line (0); the window's own thread does the switch
-static void setMic(bool on) {
+static void setMic(bool on, bool monitor = true) {
     if (on == gMicOn) return;
     if (on) {
         gMicPrevDevId = gInDevId; gMicPrevInOn = gInOn;
@@ -364,9 +368,10 @@ static void setMic(bool on) {
             for (auto& d : listInputDevices()) if (d.name == gMicName) { dev = d.id; break; }
         gInDevId = dev ? dev : pickMic();
         setInput(true);
-        gOut.inToSpeakers.store(true);
+        gOut.inToSpeakers.store(monitor);
         if (!gOut.running()) startAudio();
     } else {
+        gMagenta.guide.store(false);
         gOut.inToSpeakers.store(false);
         gInDevId = gMicPrevDevId;
         setInput(gMicPrevInOn);
@@ -2755,7 +2760,8 @@ static bool gZoneMute[NZONES] = {false, false, false, false, false};
 static int gZoneSolo = -1;
 static int gJourney = -1;                 // the journey this jam started from (-1 = none)
 static void savePiece() {
-    FILE* f = fopen(appSupportFile("create_arrangement.txt").c_str(), "w");
+    if (gMagenta.noSave) return;
+    FILE* f = fopen(appSupportFile(gMagenta.mrt3() ? "create_mrt3.txt" : "create_arrangement.txt").c_str(), "w");
     if (!f) return;
     fprintf(f, "loop %d\njourney %d\nmood %d\n", (int)gPieceLoop, gJourney, gMood);
     for (int z = 0; z < NZONES; z++) fprintf(f, "zone %d %g %d\n", z, gZoneLvl[z], (int)gZoneMute[z]);
@@ -2766,7 +2772,7 @@ static void savePiece() {
 static void loadPiece() {
     gPiece.clear();
     std::vector<ImVec2> curve;
-    if (FILE* f = fopen(appSupportFile("create_arrangement.txt").c_str(), "r")) {
+    if (FILE* f = fopen(appSupportFile(gMagenta.mrt3() ? "create_mrt3.txt" : "create_arrangement.txt").c_str(), "r")) {
         char line[200]; int d, z; float v; float cx, cy;
         while (fgets(line, sizeof line, f)) {
             MagBlock b = {}; int off = 0;
@@ -3120,13 +3126,14 @@ static bool magMidi(const MidiEvent& e) {
             return true;
         }
     if (noteOff) for (int i = MAG_SCENE0; i < MAG_NCTL; i++) if (gMagBind[i].kind == 2 && gMagBind[i].num == e.a) return true;
-    // keys: everything above the body pads is the harmony the model follows
+    // MRT2 follows pitches. For MRT3, held keys only gate TOUCH parts.
     if (gMagKeys && (noteOn || noteOff) && e.a >= 48) { gMagenta.note(e.a, noteOn); return true; }
     return false;
 }
 #endif
 // ── Create: playing along (the LIVE page) ──
-// FOLLOW: the note the mic hears (one voice, one instrument) is held for the model like a key
+// MRT3 uses the dry mic audio itself. The pitch readout remains a tuner only.
+// MRT2 FOLLOW holds one detected note for the model like a key
 // on a keyboard, on top of the KEY's own notes, so it plays around what is being played.
 // MIRROR: a phrase played into the mic is handed to the model, which answers in its style
 // or carries on from it. LOOPS and CUE live in LiveJam (live_jam.h).
@@ -3139,13 +3146,13 @@ static std::string gLiveMsg; static double gLiveMsgT = -100;
 static int gCreateRight = 0;            // the right card's page: 0 the five layers · 1 the sounds to play by hand · 2 live
 static void liveSay(const std::string& m) { gLiveMsg = m; gLiveMsgT = glfwGetTime(); }
 static void saveLive() {
-    if (FILE* f = fopen(appSupportFile("live.txt").c_str(), "w")) {
+    if (FILE* f = fopen(appSupportFile(gMagenta.mrt3() ? "live_mrt3.txt" : "live.txt").c_str(), "w")) {
         fprintf(f, "follow %d %d %g\nfeel %d\ncue %d %g %g\n", (int)gFollow, gFollowLow, gFollowHold, (int)gJam.micFeel.load(), gOut.cueChanL.load(), gJam.cueLevel.load(), gJam.dropSec.load());
         fclose(f);
     }
 }
 static void loadLive() {
-    FILE* f = fopen(appSupportFile("live.txt").c_str(), "r");
+    FILE* f = fopen(appSupportFile(gMagenta.mrt3() ? "live_mrt3.txt" : "live.txt").c_str(), "r");
     if (!f) return;
     char line[200];
     while (fgets(line, sizeof line, f)) {
@@ -3176,6 +3183,7 @@ static void mirrorEnd(bool carryOn) {
 static void liveTick(float dt) {
     static int cand = -1, sounding = -1; static float candT = 0, lostT = 0;
     const bool on = gFollow && gMicOn && gIn.running() && gMagenta.state() == MagentaSrc::Ready;
+    gMagenta.guide.store(on && gMagenta.mrt3());
     int n = -1;
     gFollowHz = 0; gFollowSure = 0;
     if (gMicOn && gIn.running()) {
@@ -3189,7 +3197,7 @@ static void liveTick(float dt) {
             while (n > 96) n -= 12;
         }
     }
-    if (!on) n = -1;
+    if (!on || gMagenta.mrt3()) n = -1;
     if (n == cand) candT += dt; else { cand = n; candT = 0; }
     if (n >= 0 && candT >= 0.045f) {            // the same note for 45 ms: it is being played
         lostT = 0;
@@ -3284,7 +3292,7 @@ static void magentaTick(float dt) {
     gMagenta.tick(dt);
     shTick(dt, gMagenta.playing());
     liveTick(dt);
-    spotifyLearnTick();
+    if (!gMagenta.mrt3()) spotifyLearnTick();
     // AVA_MAGENTA_AUTOPLAY=1: load and play on launch, and report for the first
     // half minute (a check that the model reaches the bed, without touching the UI)
     static const bool autoplay = getenv("AVA_MAGENTA_AUTOPLAY") != nullptr;
@@ -7841,6 +7849,54 @@ static void drawSoundsBody(float w, int part);
 // right, the transport along the bottom. An instrument's "..." opens its shape:
 // how it is played, and its lean turned about an axis.
 static float gMagWheelSave = 0;     // the grid was scrolled: save once the wheel has rested
+static bool composerDrums(const char* t) {
+    for (const char* drum : kMagBank[0].t) if (!strcmp(t, drum)) return true;
+    return false;
+}
+
+static void composerSound(int k, const char* text, bool adding) {
+    auto& s = gMagenta.slots[k];
+    if (!s.preset.empty()) gMagenta.slotRecording(k, "");
+    if (adding) { s = MagentaSrc::Slot(); s.target = 0.5f; }
+    s.leaving = false;
+    snprintf(s.text, sizeof s.text, "%s", text);
+    s.text2[0] = s.name[0] = 0;
+    if (composerDrums(text)) gMagenta.drums = true;
+    gMagPick = k;
+    gMagenta.commitPrompts();
+    gMagenta.save();
+}
+
+static void composerWeight(int k, float weight) {
+    auto& s = gMagenta.slots[k];
+    s.w = s.target = weight;
+    if (gMagenta.mrt3() && weight > 0 && (composerDrums(s.text) || composerDrums(s.text2)))
+        gMagenta.drums = true;
+    gMagPick = k;
+}
+
+static void bendJourney(float d) {
+    if (gCurve.empty()) return;
+    const double len = std::max(1.0, pieceLen());
+    auto clamp01 = [](float v) { return std::min(1.0f, std::max(0.0f, v)); };
+    const float pt = clamp01((float)(gPieceT / len)), c = curveAt(pt);
+    const float t2 = std::min(1.0f, pt + std::max(0.04f, (float)(20.0 / len)));
+    const float c2 = clamp01(curveAt(t2) + d);
+    std::vector<ImVec2> nc;
+    for (const ImVec2& p2 : gCurve) if (p2.x < pt - 0.005f) nc.push_back(p2);
+    if (nc.empty()) nc.push_back(ImVec2(0, pt < 0.005f ? gCurve.front().y : curveAt(0)));
+    if (pt >= 0.005f && pt < t2 - 0.01f) nc.push_back(ImVec2(pt, c));
+    if (t2 < 0.995f) nc.push_back(ImVec2(t2, c2));
+    for (const ImVec2& p2 : gCurve) if (p2.x > t2 + 0.005f && p2.x < 0.9999f) nc.push_back(p2);
+    nc.push_back(ImVec2(1, t2 < 0.995f ? gCurve.back().y : c2));
+    while (nc.size() > 24) nc.erase(nc.begin() + 1);
+    gCurve = nc; savePiece();
+}
+
+#if defined(__APPLE__) && defined(__arm64__)
+#include "cue_music.inc"
+#endif
+
 static void drawComposer(ImDrawList* dl, float W_, float H_) {
     ImGuiIO& io = ImGui::GetIO();
     ImFont* F = ImGui::GetFont();
@@ -7919,18 +7975,14 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
             }
         return got;
     };
-    auto isDrums = [&](const char* t) { for (const char* q : kMagBank[0].t) if (!strcmp(q, t)) return true; return false; };
+    auto isDrums = composerDrums;
     // the list behind an instrument: pick a sound by family, one you built, build a new one, or describe one
     auto soundMenu = [&](int k, bool adding) {
         MagentaSrc::Slot& s = gMagenta.slots[k];
         auto fresh = [&]() { if (!s.preset.empty()) gMagenta.slotRecording(k, ""); s.leaving = false; if (adding) { const float lv = 0.5f; s = MagentaSrc::Slot(); s.target = lv; } };
         auto arrive = [&]() { gMagPick = k; gMagenta.commitPrompts(); gMagenta.save(); };
         ImGui::TextDisabled(adding ? "ADD AN INSTRUMENT" : "CHANGE THIS INSTRUMENT");
-        if (const char* t = pickSound(s.text2[0] ? nullptr : s.text)) {
-            fresh(); snprintf(s.text, sizeof s.text, "%s", t); s.text2[0] = 0; s.name[0] = 0;
-            if (isDrums(t)) gMagenta.drums = true;
-            arrive();
-        }
+        if (const char* t = pickSound(s.text2[0] ? nullptr : s.text)) composerSound(k, t, adding);
         ImGui::Separator();
         if (!gMyInstr.empty() && ImGui::BeginMenu("My instruments")) {
             for (const MyInstr& mi : gMyInstr)
@@ -8046,7 +8098,7 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
         }
         y += 44 + 20;
         spaced(ImVec2(x0, y), K(0.9f), "JOURNEY", 13.0f, 2.8f);
-        {   // how much the song Spotify is playing steers the piece (all the way down: not at all)
+        if (!gMagenta.mrt3()) {   // Spotify style learning uses the MRT2 bridge
             const float lx2 = x0 + spacedW("JOURNEY", 13.0f, 2.8f) + 16, lw2 = spacedW("SPOTIFY", 10.5f, 1.4f) + 22;
             const float sx2 = lx2 + lw2 + 10, sw2 = x0 + iw - 92 - sx2;
             if (sw2 > 30) {
@@ -8156,23 +8208,11 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
             text(ImVec2(x0, y + 21), K(0.5f), l2, 12.0f);
             dl->PopClipRect();
             // bend the journey from here on: the past stays as it was played
-            auto bend = [&](float d) {
-                const float t2 = std::min(1.0f, pt + std::max(0.04f, (float)(20.0 / len)));
-                const float c2 = clamp01(curveAt(t2) + d);
-                std::vector<ImVec2> nc;
-                for (const ImVec2& p2 : gCurve) if (p2.x < pt - 0.005f) nc.push_back(p2);
-                if (nc.empty()) nc.push_back(ImVec2(0, pt < 0.005f ? gCurve.front().y : curveAt(0)));
-                if (pt >= 0.005f && pt < t2 - 0.01f) nc.push_back(ImVec2(pt, c));
-                if (t2 < 0.995f) nc.push_back(ImVec2(t2, c2));
-                for (const ImVec2& p2 : gCurve) if (p2.x > t2 + 0.005f && p2.x < 0.9999f) nc.push_back(p2);
-                nc.push_back(ImVec2(1, t2 < 0.995f ? gCurve.back().y : c2));
-                while (nc.size() > 24) nc.erase(nc.begin() + 1);
-                gCurve = nc; savePiece();
-            };
+
             for (int i = 0; i < 2; i++) {
                 const ImVec2 bc(x0 + iw - 13 - (1 - i) * 34, y + 14);
                 ImGui::SetCursorScreenPos(ImVec2(bc.x - 14, bc.y - 14));
-                if (ImGui::InvisibleButton(i ? "##cup" : "##cdown", ImVec2(28, 28))) bend(i ? 0.25f : -0.25f);
+                if (ImGui::InvisibleButton(i ? "##cup" : "##cdown", ImVec2(28, 28))) bendJourney(i ? 0.25f : -0.25f);
                 const bool hv = ImGui::IsItemHovered();
                 dl->AddCircleFilled(bc, 14, IM_COL32(255, 255, 255, hv ? 34 : 16), 28); dl->AddCircle(bc, 14, kLine, 28);
                 const float sgn = i ? -1.0f : 1.0f;
@@ -8182,7 +8222,9 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
         }
         y += 40 + 14;
         spaced(ImVec2(x0, y + 4), K(0.9f), "INSTRUMENTS", 13.0f, 2.8f);
-        {   // the key: the tonic and the mode the music is held to, so an instrument in that key can play along
+        if (gMagenta.mrt3()) {
+            spaced(ImVec2(x0 + iw - 96, y + 4), P(225), "MRT3", 12.0f, 1.6f);
+        } else {
             static const char* kNote[12] = {"C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"};
             char lt[40];
             if (gMagenta.key < 0) snprintf(lt, sizeof lt, "ANY KEY"); else { snprintf(lt, sizeof lt, "%s %s", kNote[gMagenta.key], MagentaSrc::modeName(gMagenta.mode)); for (char* c = lt; *c; c++) *c = (char)toupper(*c); }
@@ -8271,7 +8313,9 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
             // what of it is in the music right now (a TOUCH or WAVES instrument comes and goes)
             if (playing && s.w > 0.005f) dl->AddRectFilled(ImVec2(sx, my + 9), ImVec2(sx + sw * clamp01(s.w * gMagenta.playGain(k)), my + 11), P(200), 1.0f);
             float v = s.target;
-            if (slider("##lvl", ImVec2(sx, my), sw, &v, s.leaving) && !s.leaving) { s.w = s.target = v; gMagPick = k; }
+            if (slider("##lvl", ImVec2(sx, my), sw, &v, s.leaving) && !s.leaving) composerWeight(k, v);
+            if (ImGui::IsItemHovered() || ImGui::IsItemActive())
+                ImGui::SetTooltip("Style weight %.0f%%. Guides the next music. All weights at zero keep the last blend.\nBlue shows the weight after TOUCH or WAVES. Use a loop fader to change recorded volume.", 100 * s.target);
             if (ImGui::IsItemDeactivated()) gMagenta.save();
             ImGui::SetCursorScreenPos(ImVec2(bx, my - 15));
             if (ImGui::InvisibleButton("##more", ImVec2(30, 30))) { gShapeOpen = gShapeOpen == k ? -1 : k; gMagPick = k; }
@@ -8285,6 +8329,22 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
             y += rh + 5; shown++;
         }
         if (!shown) text(ImVec2(x0, y + 8), K(0.45f), "press + to add the first instrument", 14.0f);
+#if defined(__APPLE__) && defined(__arm64__)
+        if (gMagenta.mrt3()) {
+            const float cy = b.y - 74;
+            const bool compact = y + 15 > cy;
+            if (compact) {
+                ImGui::SetCursorScreenPos(ImVec2(x0, b.y - 42));
+                if (ImGui::Button("Cue music")) ImGui::OpenPopup("##cuePopup");
+            }
+            if (!compact || ImGui::BeginPopup("##cuePopup")) {
+                if (!compact) ImGui::SetCursorScreenPos(ImVec2(x0, cy));
+                drawCueField(iw);
+                if (compact) ImGui::EndPopup();
+            }
+            pollMusicCue();
+        }
+#endif
     }
 
     // ── the middle: the bed, or the shape of the instrument that is open ──
@@ -8928,28 +8988,34 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                 if (pill("##lvon", ImVec2(px, ly), 50, micLive ? "ON" : "OFF", gMicOn, true, gMicOn ? (micLive ? gInDevName.c_str() : "the mic is not running") : "turn the mic on: a voice or an instrument joins the model's music\n(the mic itself is picked on the Audio page: right-click its mic button)")) setMic(!gMicOn);
                 px += 56;
                 bool hear = gOut.inToSpeakers.load();
-                if (pill("##lvhear", ImVec2(px, ly), 58, "HEAR", gMicOn && hear, gMicOn, "the mic comes out of the speakers with the music.\nOff: it is only listened to (for FOLLOW and MIRROR) and felt.\nWith speakers in the same room as the mic this can feed back: turn it off, or use headphones.")) gOut.inToSpeakers.store(!hear);
+                if (pill("##lvhear", ImVec2(px, ly), 58, "HEAR", gMicOn && hear, gMicOn, "the mic comes out of the speakers with the music.\nOff: it is only listened to (for live guidance) and felt.\nWith speakers in the same room as the mic this can feed back: turn it off, or use headphones.")) gOut.inToSpeakers.store(!hear);
                 px += 64;
                 bool feel = gJam.micFeel.load();
                 if (pill("##lvfeel", ImVec2(px, ly), 54, "FEEL", gMicOn && feel, gMicOn, "the mic is felt on the bed together with the model's music")) { gJam.micFeel.store(!feel); saveLive(); }
                 px += 60;
-                if (pill("##lvfol", ImVec2(px, ly), 74, "FOLLOW", gFollow, true, "the note you play or sing is held for the model, on top of the KEY, so it plays around you.\nOne note at a time: a chord is not read.\nMeasured: right 99% of the time when you are 12 dB louder than the room's music in the mic,\nabout 86% at 6 dB, not usable when the music is as loud as you. Play close to the mic.")) { gFollow = !gFollow; if (gFollow && !gMicOn) setMic(true); saveLive(); }
+                if (pill("##lvfol", ImVec2(px, ly), 74, "FOLLOW", gFollow, true, gMagenta.mrt3() ? "Guide MRT3 with the live microphone before effects. Off feeds silence. Use headphones to keep the speakers out of the mic." : "the note you play or sing is held for the model, on top of the KEY, so it plays around you.\nOne note at a time: a chord is not read.\nMeasured: right 99% of the time when you are 12 dB louder than the room's music in the mic,\nabout 86% at 6 dB, not usable when the music is as loud as you. Play close to the mic.")) { gFollow = !gFollow; if (gFollow && !gMicOn) setMic(true, !gMagenta.mrt3()); saveLive(); }
                 if (micLive) {      // its level, under the row
                     const float pk = std::min(1.0f, gJam.micPeak.load() * 1.4f);
                     dl->AddRectFilled(ImVec2(lx, ly + 33), ImVec2(lx + lw, ly + 35), K(0.06f), 1);
                     dl->AddRectFilled(ImVec2(lx, ly + 33), ImVec2(lx + lw * pk, ly + 35), gFollowNote >= 0 ? P(255) : K(0.6f), 1);
                 }
                 ly += 40;
-                char fl[96]; snprintf(fl, sizeof fl, "listening for: %s  \xC2\xB7  holds %.1f s", gFollowLow ? "an instrument (over 200 Hz)" : "a voice (over 60 Hz)", gFollowHold);
-                ImGui::SetCursorScreenPos(ImVec2(lx, ly - 2));
-                if (ImGui::InvisibleButton("##lvlow", ImVec2(lw, 18))) { gFollowLow = !gFollowLow; saveLive(); }
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("click: a voice (everything over 60 Hz) or an instrument (over 200 Hz: harmonica, flute, whistle).\nThe higher cut keeps the room's bass out of it.\nscroll: how long a note stays held after you stop (so the model has time to hear it)");
-                if (ImGui::IsItemHovered() && io.MouseWheel != 0) { gFollowHold = std::min(4.0f, std::max(0.1f, gFollowHold + io.MouseWheel * 0.1f)); saveLive(); }
-                text(ImVec2(lx, ly), K(ImGui::IsItemHovered() ? 0.8f : 0.4f), fl, 12.0f);
+                if (gMagenta.mrt3()) {
+                    text(ImVec2(lx, ly), K(0.65f), !gFollow ? "MRT3  /  mic guide off" :
+                        !micLive ? "MRT3  /  waiting for mic" : gMagenta.guide.load() && playing ?
+                        "MRT3  /  following live audio" : "MRT3  /  press Play to follow", 12.0f);
+                } else {
+                    char fl[96]; snprintf(fl, sizeof fl, "listening for: %s  \xC2\xB7  holds %.1f s", gFollowLow ? "an instrument (over 200 Hz)" : "a voice (over 60 Hz)", gFollowHold);
+                    ImGui::SetCursorScreenPos(ImVec2(lx, ly - 2));
+                    if (ImGui::InvisibleButton("##lvlow", ImVec2(lw, 18))) { gFollowLow = !gFollowLow; saveLive(); }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("click: a voice (everything over 60 Hz) or an instrument (over 200 Hz: harmonica, flute, whistle).\nThe higher cut keeps the room's bass out of it.\nscroll: how long a note stays held after you stop (so the model has time to hear it)");
+                    if (ImGui::IsItemHovered() && io.MouseWheel != 0) { gFollowHold = std::min(4.0f, std::max(0.1f, gFollowHold + io.MouseWheel * 0.1f)); saveLive(); }
+                    text(ImVec2(lx, ly), K(ImGui::IsItemHovered() ? 0.8f : 0.4f), fl, 12.0f);
+                }
                 ly += 28;
             }
             // ── MIRROR ──
-            {
+            if (!gMagenta.mrt3()) {
                 const bool listening = gMirrorFrom >= 0, answering = gMagenta.infl > 0.005f && gMagenta.inflId.rfind("mic_", 0) == 0;
                 const bool said = glfwGetTime() - gLiveMsgT < 8.0;
                 head("MIRROR", gMagenta.listening() && !listening ? "the model is listening" : said ? gLiveMsg.c_str() : "");
@@ -9020,7 +9086,7 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                 const int nch = gOut.activeChannels, cc = gOut.cueChanL.load();
                 const bool cueOn = gJam.cue.load(), dropping = gJam.dropping.load();
                 char op[32]; if (cc >= 0) snprintf(op, sizeof op, "OUT %d-%d", cc + 1, cc + 2); else snprintf(op, sizeof op, "NO OUTPUT");
-                spaced(ImVec2(lx, ly), K(0.5f), "CUE", 11.5f, 2.0f);
+                spaced(ImVec2(lx, ly), K(0.5f), gMagenta.mrt3() ? "HEADPHONES" : "CUE", 11.5f, 2.0f);
                 const float ow = spacedW(op, 10.5f, 1.4f) + 24;
                 if (pill("##lvout", ImVec2(lx + lw - ow, ly - 8), ow, op, false, true, "which pair of outputs the headphones are on (a spare pair of the interface)")) ImGui::OpenPopup("##lvoutp");
                 if (ImGui::BeginPopup("##lvoutp")) {
@@ -9132,7 +9198,7 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
             else if (playing) {
                 // what it plays through, and what the leveller is doing: the first things to look at when nothing is heard
                 const bool dev = gSelDevice >= 0 && gSelDevice < (int)gDevices.size();
-                snprintf(line, sizeof line, "%s  ·  %d gap%s  ·  %s%s  ·  level %+.0f dB", gMagenta.listening() ? "listening" : "playing", gMagenta.dropped, gMagenta.dropped == 1 ? "" : "s",
+                snprintf(line, sizeof line, "%s  ·  %d gap%s  ·  %s%s  ·  level %+.0f dB", gMagenta.mrt3() ? (gMagenta.guide.load() ? "MRT3 + mic" : "MRT3") : gMagenta.listening() ? "listening" : "playing", gMagenta.dropped, gMagenta.dropped == 1 ? "" : "s",
                          dev ? gDevices[gSelDevice].name.c_str() : "no output chosen", dev && gDevices[gSelDevice].channels < 7 ? " (music only: no bed channels)" : "", gMagenta.gainDb.load());
             }
             else if (!gMagRecMsg.empty()) snprintf(line, sizeof line, "%s", gMagRecMsg.c_str());
@@ -9852,6 +9918,9 @@ static void startRemote() {}
 #endif
 
 int main(int argc, char** argv) {
+#if defined(__APPLE__) && defined(__arm64__)
+    if (argc > 1 && std::strcmp(argv[1], "--mrt3test") == 0) return runMrt3Test(argc > 2 && std::strcmp(argv[2], "--long") == 0);
+#endif
     if (argc > 1 && std::strcmp(argv[1], "--selftest") == 0) return runSelfTest();
     if (argc > 2 && std::strcmp(argv[1], "--routetest") == 0) return runRouteTest(argv[2]);
     if (argc > 2 && std::strcmp(argv[1], "--ping") == 0) return runPing(argc - 2, argv + 2);
@@ -9875,6 +9944,7 @@ int main(int argc, char** argv) {
     glfwSetDropCallback(win, [](GLFWwindow*, int count, const char** paths) {
         if (count < 1) return;
         if (gMode == 2 && gArtifactTab == 3 && gMagenta.state() == MagentaSrc::Ready && !std::filesystem::is_directory(paths[0])) {
+            if (gMagenta.mrt3()) { gMagRecMsg = "MRT3 uses LIVE > FOLLOW for audio input. File continuation needs MRT2."; return; }
             gMagenta.continueFromFile(paths[0]);      // Create: the music carries on from the dropped track
             return;
         }
@@ -9944,11 +10014,13 @@ int main(int argc, char** argv) {
     gOut.genRead = MagentaSrc::readCb;
     gOut.genCtx = &gMagenta;
     gOut.jam = &gJam;
-    loadLive();
+    gMagenta.mic = &gJam;
     gOut.rec = &gRec;
 #ifdef __APPLE__
     { std::string d = appSupportFile("magenta"); mkdir(d.c_str(), 0755); gMagenta.setDirs(d); }
 #endif
+    loadLive();
+    if (gMagenta.mrt3()) gFollow = false; // opt into audio guidance each launch
     gMagenta.load();
     loadMagMidi();
     loadPiece();

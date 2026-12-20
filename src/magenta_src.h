@@ -15,6 +15,9 @@
 #include <thread>
 #include <vector>
 
+class LiveJam;
+class Mrt3Stream;
+
 class MagentaSrc {
 public:
     static constexpr int kSlots = 6;
@@ -109,11 +112,17 @@ public:
     float yaw = 0.0f, pitch = 0.0f;   // radians
     float turn = 0.0f;                // degrees a second it turns by itself while playing
     bool hasSpace() const { return axesOk_; }
+    bool articulations() const { return articOk_; }
     bool shapes(int i) const { return axesOk_ && i >= 0 && i < kSlots && hasBase_[i]; }
     void spaceMatrix(float m[9]) const;                       // the turn, row-major
     void placed(int i, float out[3]) const;                   // slot i after the turn: what is heard
 
     ~MagentaSrc();
+    bool mrt3() const { return !python_.empty(); }
+    const std::string& python() const { return python_; }
+    std::string workerPath(const char* name) const;
+    const LiveJam* mic = nullptr;
+    std::atomic<bool> guide{false};
     // where things live; `why` says what is missing
     bool installed(std::string* why = nullptr);
     void setDirs(const std::string& appSupportMagenta);   // presets + the library
@@ -174,6 +183,9 @@ public:
 
 private:
     bool openLib();
+    std::string python_, lastStyle_;
+    Mrt3Stream* stream_ = nullptr;
+    void pushMrt3(float dt);
     void pushParams();
     void pushWeights();
     void loadAxes();
