@@ -84,6 +84,10 @@ public:
     // the sound grid: how far its edge pulls the sound, and how quickly the sound follows a move (seconds)
     float reach = 0.6f, followSec = 0.5f;
     float viewTilt = 0.60f, viewDepth = 4.2f;      // how the grid is looked at (the panel only)
+    // feel the form: the body lies through the picture of the music (head at the top, feet at the bottom) and
+    // every zone is as strong as the form reaches towards it. feelTurn = which side of the form the body lies on
+    // (radians), feelDepth = how much of it is felt (0 = every zone alike).
+    bool feel = false; float feelTurn = 0.0f, feelDepth = 0.7f;
     float shDeg = 6.0f;            // the picture's finest detail: the highest degree of spherical harmonic in the sum
     std::atomic<float> rawDb{-120.0f}, gainDb{0.0f};   // what the model wrote, and what the leveller adds (for the panel and the log)
     // how loud the journey is right now, 0..1 (the composer's JOURNEY curve): the

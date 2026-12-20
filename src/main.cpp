@@ -3162,7 +3162,7 @@ static void mirrorEnd(bool carryOn) {
     if (x.size() / 2 < 48000) { liveSay("under a second: play a longer phrase"); return; }
     double sq = 0; for (float v : x) sq += (double)v * v;
     if (std::sqrt(sq / (double)x.size()) < 0.0008) { liveSay("the mic heard nothing"); return; }
-    if (gMagenta.state() != MagentaSrc::Ready) { liveSay("press GENERATE first: the model is not loaded"); return; }
+    if (gMagenta.state() != MagentaSrc::Ready) { liveSay("press PLAY first: the model is not loaded"); return; }
     // the style is read ten seconds at a time: a shorter phrase is repeated until it fills that
     std::vector<float> y = x;
     while (y.size() / 2 < 484800) y.insert(y.end(), x.begin(), x.end());
@@ -3197,6 +3197,74 @@ static void liveTick(float dt) {
     gFollowNote = sounding;
     if (gMirrorFrom >= 0 && gJam.micFrames() - gMirrorFrom > 24LL * 48000) mirrorEnd(false);   // 24 seconds is all the model takes
 }
+// The picture of the music: a sum of spherical harmonics. Each band of what the model is playing (lowest to
+// highest) feeds one degree (0 .. 8): the band's level is that degree's amount, shared between its orders by how
+// hard the band is striking, and each order's phase turns at a speed set by the band's level and the stereo width.
+// Kept up every frame (shTick), drawn by the instrument panel, and felt on the bed when FEEL is on.
+static const int SHL = 8;
+static float shE[SHL + 1] = {0}, shC[SHL + 1] = {0}, shPh[SHL + 1][SHL + 1] = {{0}}, shA[SHL + 1][SHL + 1] = {{0}}, shN[SHL + 1][SHL + 1] = {{0}}, shBase = 0.4f;
+static float gFeelGain[NZONES] = {1, 1, 1, 1, 1};      // what FEEL makes of each zone right now (1 = untouched, never above 1)
+// the sum of every degree above 0 in the direction m (a unit vector, y up); only >= 0: that one degree alone
+static float shSum(const float* m, int only) {
+    const float x = std::min(1.0f, std::max(-1.0f, m[1])), sx = std::sqrt(std::max(0.0f, 1.0f - x * x)), ph = std::atan2(m[2], m[0]);
+    float f = 0, pmm = 1.0f;
+    for (int mm = 0; mm <= SHL; mm++) {
+        if (mm) pmm *= -(2 * mm - 1) * sx;                    // P_m^m
+        float p0 = pmm, p1 = x * (2 * mm + 1) * pmm;
+        const float cm = std::cos(mm * ph), sm = std::sin(mm * ph);
+        for (int l = mm; l <= SHL; l++) {
+            float pl;
+            if (l == mm) pl = p0; else if (l == mm + 1) pl = p1;
+            else { pl = ((2 * l - 1) * x * p1 - (l + mm - 1) * p0) / (l - mm); p0 = p1; p1 = pl; }
+            if (l == 0) continue;                            // degree 0 is the size of the whole form
+            if (only >= 0 && l != only) continue;
+            const float am = shA[l][mm];
+            if (am > 1e-5f) f += am * shN[l][mm] * pl * (cm * std::cos(shPh[l][mm]) - sm * std::sin(shPh[l][mm]));
+        }
+    }
+    return f;
+}
+// where zone z of the body lies on the form: five places down one side of it, head near the top, feet near the
+// bottom. Turning (feelTurn) walks the body round the form, so it feels the same music from another side.
+static void feelDir(int z, float* m) {
+    const float th = (z + 0.5f) / NZONES * 3.1415927f, ph = gMagenta.feelTurn;
+    m[0] = std::sin(th) * std::cos(ph); m[1] = std::cos(th); m[2] = std::sin(th) * std::sin(ph);
+}
+static void shTick(float dtIn, bool playing) {
+    if (shN[0][0] == 0) {
+        double fact[2 * SHL + 2]; fact[0] = 1; for (int i = 1; i < 2 * SHL + 2; i++) fact[i] = fact[i - 1] * i;
+        for (int l = 0; l <= SHL; l++) for (int mm = 0; mm <= l; mm++) shN[l][mm] = (float)(std::sqrt(fact[l - mm] / fact[l + mm]) * (mm ? 1.41421356 : 1.0));
+    }
+    const float dt = std::min(0.1f, dtIn), deg = std::min((float)SHL, std::max(0.0f, gMagenta.shDeg));
+    const float wide = playing ? gMagenta.side.load() : 0.0f;
+    static const bool fake = getenv("AVA_SH_TEST") != nullptr;      // screenshots: stand-in levels, no model needed
+    float tot = 0;
+    for (int l = 0; l <= SHL; l++) {
+        float lv = playing ? gMagenta.band[l].load() : 0.0f, hit = playing ? gMagenta.bandHit[l].load() : 0.0f;
+        if (fake) { lv = 0.45f + 0.35f * std::sin(1.7f * l + 0.6f); hit = 0.5f + 0.5f * std::sin(2.3f * l); shE[l] = lv; shC[l] = hit; shPh[l][l / 2] = 0.7f * l; }
+        shE[l] += (lv - shE[l]) * (1.0f - std::exp(-dt / 0.10f));
+        shC[l] += (hit - shC[l]) * (1.0f - std::exp(-dt / (hit > shC[l] ? 0.05f : 0.35f)));
+        const float gate = std::min(1.0f, std::max(0.0f, deg - l + 1.0f));      // the slider lets the top degree in gradually
+        tot += shE[l];
+        float wsum = 0, w[SHL + 1];
+        for (int mm = 0; mm <= l; mm++) { const float u = l ? (float)mm / l : 0.0f, d = u - shC[l]; w[mm] = std::exp(-d * d / 0.09f); wsum += w[mm]; }
+        for (int mm = 0; mm <= l; mm++) {
+            shA[l][mm] = gate * shE[l] * w[mm] / wsum * (1.0f + 0.5f * l);
+            shPh[l][mm] = std::fmod(shPh[l][mm] + dt * ((l + mm) & 1 ? -1.0f : 1.0f) * (0.12f + 1.5f * shE[l] + 0.8f * wide) * (0.4f + 0.6f * mm / std::max(1, l)), 6.2831853f);
+        }
+    }
+    const float want = playing ? 0.30f + 0.30f * std::min(1.0f, tot / 4.5f) : 0.42f;
+    shBase += (want - shBase) * (1.0f - std::exp(-dt / 0.4f));
+    // FEEL: every zone as strong as the form reaches towards it, measured against the body's average. The
+    // strongest zone stays at its own level and the others come down, so this never makes anything louder.
+    float f[NZONES], mean = 0, raw[NZONES], mx = 0;
+    for (int z = 0; z < NZONES; z++) { float m[3]; feelDir(z, m); f[z] = shSum(m, -1); mean += f[z] / NZONES; }
+    for (int z = 0; z < NZONES; z++) { raw[z] = std::max(0.10f, 1.0f + 1.3f * gMagenta.feelDepth * (f[z] - mean)); mx = std::max(mx, raw[z]); }
+    const bool on = gMagenta.feel && (playing || fake);
+    if (static int once = 0; on && fake && getenv("AVA_FEEL") && ++once == 30)
+        fprintf(stderr, "[feel] turn %.0f deg depth %.2f · head %.2f heart %.2f belly %.2f butt %.2f feet %.2f\n", gMagenta.feelTurn * 57.29578f, gMagenta.feelDepth, raw[0] / mx, raw[1] / mx, raw[2] / mx, raw[3] / mx, raw[4] / mx);
+    for (int z = 0; z < NZONES; z++) gFeelGain[z] += ((on ? raw[z] / mx : 1.0f) - gFeelGain[z]) * (1.0f - std::exp(-dt / 0.12f));
+}
 // every frame: glides, and the octagon's held pads become held notes
 static void magentaTick(float dt) {
     // AVA_MAGENTA_TURN=<degrees a second>: instruments placed off-centre and the sound
@@ -3212,6 +3280,7 @@ static void magentaTick(float dt) {
         }
     }
     gMagenta.tick(dt);
+    shTick(dt, gMagenta.playing());
     liveTick(dt);
     spotifyLearnTick();
     // AVA_MAGENTA_AUTOPLAY=1: load and play on launch, and report for the first
@@ -3251,7 +3320,7 @@ static void magentaTick(float dt) {
         gMagenta.continueFrom(gMagPendingContinue); gMagPendingContinue.clear();
     }
     for (int z = 0; z < NZONES; z++)
-        gOut.genZone[z].store(!gZoneMute[z] && (gZoneSolo < 0 || gZoneSolo == z) ? gZoneLvl[z] : 0.0f);
+        gOut.genZone[z].store(!gZoneMute[z] && (gZoneSolo < 0 || gZoneSolo == z) ? gZoneLvl[z] * gFeelGain[z] : 0.0f);
     // the piece: the playhead walks the blocks while the model plays
     if (gPiecePlaying && gMagenta.playing() && !gPiece.empty()) {
         gPieceT += dt;
@@ -7910,7 +7979,7 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
     const float top = 112.0f, bottom = H_ - 104.0f;
     const float LW = sh.LW, RW = sh.RW;
     const double len = std::max(1.0, pieceLen());
-    // play / pause: the same thing the GENERATE pill does (the first press loads the model)
+    // play / pause: the same thing the PLAY pill does (the first press loads the model)
     auto playToggle = [&]() {
         std::string why;
         if (st == MagentaSrc::Off && !gMagenta.installed(&why)) return;
@@ -8308,53 +8377,11 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
             // its orders by how hard the band is striking (held notes sit in the rings around the axis, strikes move
             // out into the lobes), and each order's phase turns at a speed set by the band's level and the stereo
             // width. Everything is eased, so the form only ever changes continuously.
-            static const int SHL = 8;
-            static float shE[SHL + 1] = {0}, shC[SHL + 1] = {0}, shPh[SHL + 1][SHL + 1] = {{0}}, shA[SHL + 1][SHL + 1] = {{0}}, shN[SHL + 1][SHL + 1] = {{0}}, shBase = 0.4f;
-            if (shN[0][0] == 0) {
-                double fact[2 * SHL + 2]; fact[0] = 1; for (int i = 1; i < 2 * SHL + 2; i++) fact[i] = fact[i - 1] * i;
-                for (int l = 0; l <= SHL; l++) for (int mm = 0; mm <= l; mm++) shN[l][mm] = (float)(std::sqrt(fact[l - mm] / fact[l + mm]) * (mm ? 1.41421356 : 1.0));
-            }
-            {
-                const float dt = std::min(0.1f, io.DeltaTime), deg = std::min((float)SHL, std::max(0.0f, gMagenta.shDeg));
-                const float wide = playing ? gMagenta.side.load() : 0.0f;
-                float tot = 0;
-                for (int l = 0; l <= SHL; l++) {
-                    float lv = playing ? gMagenta.band[l].load() : 0.0f, hit = playing ? gMagenta.bandHit[l].load() : 0.0f;
-                    static const bool fake = getenv("AVA_SH_TEST") != nullptr;      // screenshots: stand-in levels, no model needed
-                    if (fake) { lv = 0.45f + 0.35f * std::sin(1.7f * l + 0.6f); hit = 0.5f + 0.5f * std::sin(2.3f * l); shE[l] = lv; shC[l] = hit; shPh[l][l / 2] = 0.7f * l; }
-                    shE[l] += (lv - shE[l]) * (1.0f - std::exp(-dt / 0.10f));
-                    shC[l] += (hit - shC[l]) * (1.0f - std::exp(-dt / (hit > shC[l] ? 0.05f : 0.35f)));
-                    const float gate = std::min(1.0f, std::max(0.0f, deg - l + 1.0f));      // the slider lets the top degree in gradually
-                    tot += shE[l];
-                    float wsum = 0, w[SHL + 1];
-                    for (int mm = 0; mm <= l; mm++) { const float u = l ? (float)mm / l : 0.0f, d = u - shC[l]; w[mm] = std::exp(-d * d / 0.09f); wsum += w[mm]; }
-                    for (int mm = 0; mm <= l; mm++) {
-                        shA[l][mm] = gate * shE[l] * w[mm] / wsum * (1.0f + 0.5f * l);
-                        shPh[l][mm] = std::fmod(shPh[l][mm] + dt * ((l + mm) & 1 ? -1.0f : 1.0f) * (0.12f + 1.5f * shE[l] + 0.8f * wide) * (0.4f + 0.6f * mm / std::max(1, l)), 6.2831853f);
-                    }
-                }
-                const float want = playing ? 0.30f + 0.30f * std::min(1.0f, tot / 4.5f) : 0.42f;
-                shBase += (want - shBase) * (1.0f - std::exp(-dt / 0.4f));
-            }
+            // (the sum itself is kept up every frame by shTick, so the bed can feel it while this panel is shut)
             // only < 0: the whole sum, as instrument `ss` wears it (amp = how much of the music's detail and size it gets).
             // only = l: that one degree alone, as its own solid.
             auto radG = [&](const float* m, int only, const MagentaSrc::Slot& ss, float amp) {
-                const float x = std::min(1.0f, std::max(-1.0f, m[1])), sx = std::sqrt(std::max(0.0f, 1.0f - x * x)), ph = std::atan2(m[2], m[0]);
-                float f = 0, pmm = 1.0f;
-                for (int mm = 0; mm <= SHL; mm++) {
-                    if (mm) pmm *= -(2 * mm - 1) * sx;                    // P_m^m
-                    float p0 = pmm, p1 = x * (2 * mm + 1) * pmm;
-                    const float cm = std::cos(mm * ph), sm = std::sin(mm * ph);
-                    for (int l = mm; l <= SHL; l++) {
-                        float pl;
-                        if (l == mm) pl = p0; else if (l == mm + 1) pl = p1;
-                        else { pl = ((2 * l - 1) * x * p1 - (l + mm - 1) * p0) / (l - mm); p0 = p1; p1 = pl; }
-                        if (l == 0) continue;                            // degree 0 is the size of the whole form
-                        if (only >= 0 && l != only) continue;
-                        const float am = shA[l][mm];
-                        if (am > 1e-5f) f += am * shN[l][mm] * pl * (cm * std::cos(shPh[l][mm]) - sm * std::sin(shPh[l][mm]));
-                    }
-                }
+                const float f = shSum(m, only);
                 if (only >= 0) return 0.62f * std::min(1.4f, std::max(0.10f, 0.40f + 0.30f * shE[only] + 0.55f * f / (1.0f + 0.25f * only)));
                 const float ln = 1.0f + 0.38f * (m[0] * ss.pos[0] + m[1] * ss.pos[1] + m[2] * ss.pos[2]);
                 return 0.62f * std::min(1.5f, std::max(0.10f, (shBase + 0.25f * shA[0][0] + 0.30f * f * amp) * ln * (0.45f + 0.55f * amp)));
@@ -8442,6 +8469,32 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                 if (!gBuildOpen) dl->AddRect(bp, ImVec2(bp.x + buildW, bp.y + 24), kLine, 12);
                 spaced(ImVec2(bp.x + 11, bp.y + 6), gBuildOpen ? kWhite : K(0.8f), "BUILD", 10.5f, 1.4f);
                 if (bh) ImGui::SetTooltip(gBuildOpen ? "fold the builder away" : "build the instrument: how it is played, a second sound melted in, when it sounds, and keeping it");
+            }
+            {   // FEEL: the bed feels this form. The body lies down one side of it; turning walks it round to another side
+                const float gridW = spacedW("GRID", 10.5f, 1.4f) + 22, fw = spacedW("FEEL", 10.5f, 1.4f) + 22;
+                const ImVec2 fp(lx0 + 14 + buildW + 8 + (gShView == 0 ? gridW + 8 : 0), a.y + headH + 2);
+                ImGui::SetCursorScreenPos(fp);
+                if (ImGui::InvisibleButton("##feelset", ImVec2(fw, 24))) ImGui::OpenPopup("##feelp");
+                const bool fh = ImGui::IsItemHovered(), fon = gMagenta.feel;
+                dl->AddRectFilled(fp, ImVec2(fp.x + fw, fp.y + 24), fon ? K(fh ? 0.9f : 1.0f) : IM_COL32(255, 255, 255, fh ? 34 : 16), 12);
+                if (!fon) dl->AddRect(fp, ImVec2(fp.x + fw, fp.y + 24), kLine, 12);
+                spaced(ImVec2(fp.x + 11, fp.y + 6), fon ? kWhite : K(0.8f), "FEEL", 10.5f, 1.4f);
+                if (fh) ImGui::SetTooltip("feel this form on the bed: the body lies down one side of it, head at the top, feet at the bottom,\nand every zone is as strong as the form reaches towards it. One mix has no direction of its own:\nthis gives it one, and TURN lets you feel the same music from another side.");
+                if (ImGui::BeginPopup("##feelp")) {
+                    if (ImGui::Checkbox("feel the form on the bed", &gMagenta.feel)) gMagenta.save();
+                    ImGui::SetNextItemWidth(220);
+                    ImGui::SliderAngle("turn", &gMagenta.feelTurn, -180.0f, 180.0f, "%.0f deg");
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("which side of the form the body lies on: the perspective it is felt from");
+                    if (ImGui::IsItemDeactivatedAfterEdit()) gMagenta.save();
+                    ImGui::SetNextItemWidth(220);
+                    ImGui::SliderFloat("depth", &gMagenta.feelDepth, 0.0f, 1.0f, "%.2f");
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("how much of the form is felt: 0 = every zone alike, 1 = the hollows go nearly silent.\nIt only ever turns zones down, never up.");
+                    if (ImGui::IsItemDeactivatedAfterEdit()) gMagenta.save();
+                    ImGui::Separator();
+                    ImGui::TextDisabled("THE BODY NOW");
+                    for (int z = 0; z < NZONES; z++) { ImGui::ProgressBar(gFeelGain[z], ImVec2(160, 5), ""); ImGui::SameLine(); ImGui::TextUnformatted(z == 3 ? "ROOT" : kZoneNames[z]); }
+                    ImGui::EndPopup();
+                }
             }
             if (gShView != 0) {
                 // the stack: solids standing on top of each other in one column
@@ -8667,6 +8720,30 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                 }
             }
             for (const Dot& d : dots) if (d.front) dl->AddCircleFilled(d.p, d.r, IM_COL32(255, 255, 255, (int)(d.a * 255)), 6);
+            if (gMagenta.feel) {     // where the body lies on the form: five points, head to feet, each as bright as that zone is felt
+                ImVec2 prev;
+                for (int z = 0; z < NZONES; z++) {
+                    float m[3], w3[3], v[3]; feelDir(z, m);
+                    const float r = radius(m) + 0.03f;
+                    MagentaSrc::spin(s.rotAxis, s.rot, m, w3);
+                    for (float& q2 : w3) q2 *= r;
+                    view(w3, v);
+                    const ImVec2 pz = scr(v); const float g = clamp01(gFeelGain[z]);
+                    if (z) dl->AddLine(prev, pz, IM_COL32(255, 255, 255, 70), 1.0f);
+                    prev = pz;
+                }
+                for (int z = 0; z < NZONES; z++) {
+                    float m[3], w3[3], v[3]; feelDir(z, m);
+                    const float r = radius(m) + 0.03f;
+                    MagentaSrc::spin(s.rotAxis, s.rot, m, w3);
+                    for (float& q2 : w3) q2 *= r;
+                    view(w3, v);
+                    const ImVec2 pz = scr(v); const float g = clamp01(gFeelGain[z]);
+                    dl->AddCircleFilled(pz, 3.0f + 5.0f * g, IM_COL32(255, 255, 255, (int)(60 + 195 * g)), 16);
+                    dl->AddCircle(pz, 3.0f + 5.0f * g, IM_COL32(10, 10, 12, 255), 16, 1.2f);
+                    text(ImVec2(pz.x + 12, pz.y - 7), K(0.45f + 0.5f * g), z == 3 ? "ROOT" : kZoneNames[z], 10.5f);
+                }
+            }
             for (int ax = 0; ax < 3; ax++)
                 for (int e = 0; e < 2; e++) {
                     float p[3] = {0, 0, 0}, v[3]; p[ax] = (e ? 1.0f : -1.0f) * 1.5f; view(p, v);
@@ -9012,6 +9089,28 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
             if (slider("##zl", ImVec2(sx, my), sw, &v, !on)) gZoneLvl[z] = v;
             if (ImGui::IsItemDeactivated()) touched = true;
             if (ImGui::IsItemHovered() || ImGui::IsItemActive()) ImGui::SetTooltip("%s: %.0f%%", kZoneName[z], clamp01(gZoneLvl[z]) * 100.0f);
+            if (rh >= 56) {   // the degrees as this section gets them: nine marks, lowest band on the left, each reaching up where
+                              // that degree swells towards this part of the body and down where it is hollow there
+                static const char* kBandOf[SHL + 1] = {"under 60 Hz", "60-120 Hz", "120-250 Hz", "250-500 Hz", "0.5-1 kHz", "1-2 kHz", "2-4 kHz", "4-8 kHz", "over 8 kHz"};
+                float m[3]; feelDir(z, m);
+                const float y0 = my + 27, hh = std::min(11.0f, rh / 2 - 27), cw = sw / (SHL + 1);
+                const int top = (int)std::ceil(std::min((float)SHL, std::max(0.0f, gMagenta.shDeg)));
+                dl->AddLine(ImVec2(sx, y0), ImVec2(sx + sw, y0), K(0.06f), 1.0f);
+                int hov = -1; float hv = 0;
+                for (int l = 0; l <= SHL; l++) {
+                    const float val = l ? shSum(m, l) / (1.0f + 0.5f * l) : shE[0];
+                    const float t = l ? std::tanh(val * 4.5f) : std::min(1.0f, val * 1.6f), x0 = sx + l * cw + 2, x1 = sx + (l + 1) * cw - 2;
+                    if (l > top) { dl->AddRectFilled(ImVec2(x0, y0 - 0.5f), ImVec2(x1, y0 + 0.5f), K(0.04f)); continue; }      // above DETAIL: not in the picture
+                    const float a2 = (on ? 1.0f : 0.3f) * (gMagenta.feel ? 1.0f : 0.6f);
+                    if (std::fabs(t) * hh >= 0.6f)
+                        dl->AddRectFilled(ImVec2(x0, t > 0 ? y0 - t * hh : y0 + 1), ImVec2(x1, t > 0 ? y0 : y0 + 1 - t * hh), zoneCol(z, (t > 0 ? 0.35f + 0.65f * t : 0.25f) * a2), 1.5f);
+                    else dl->AddRectFilled(ImVec2(x0, y0 - 0.5f), ImVec2(x1, y0 + 0.5f), K(0.12f));
+                    if (io.MousePos.x >= x0 - 2 && io.MousePos.x < x1 + 2 && io.MousePos.y >= y0 - hh - 2 && io.MousePos.y <= y0 + hh + 2) { hov = l; hv = t; }
+                }
+                if (hov >= 0) ImGui::SetTooltip("degree %d (%s) at the %s: %s\nThe nine marks are the nine degrees of the form, lowest band on the left, as this part of the body gets them.\n%s", hov, kBandOf[hov], kZoneName[z],
+                    hov == 0 ? "the size of the whole form, the same everywhere" : hv > 0.08f ? "swells towards it" : hv < -0.08f ? "hollow here" : "level here",
+                    gMagenta.feel ? "FEEL is on: the bed follows them." : "FEEL (in an instrument's panel) makes the bed follow them.");
+            }
             ImGui::PopID();
         }
         if (touched) savePiece();
@@ -9085,7 +9184,14 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
         }
         const bool gh2 = ImGui::IsItemHovered();
         dl->AddRectFilled(ImVec2(gx, yc - gh / 2), ImVec2(gx + gw, yc + gh / 2), K(inst ? (gh2 ? 0.86f : 1.0f) : 0.3f), gh / 2);
-        spacedC(ImVec2(gx + gw / 2, yc), kWhite, playing ? "PAUSE" : wantPlay || st == MagentaSrc::Loading ? "LOADING" : "GENERATE", 15.0f, 3.2f);
+        {   // a play button: the sign and its word (pause while it plays, LOADING while the model comes up)
+            const bool loading = !playing && (wantPlay || st == MagentaSrc::Loading);
+            const char* word = playing ? "PAUSE" : loading ? "LOADING" : "PLAY";
+            const float ww = spacedW(word, 15.0f, 3.2f), iw = loading ? 0.0f : 26.0f, x0 = std::floor(gx + gw / 2 - (ww + iw) / 2);
+            if (playing) { dl->AddRectFilled(ImVec2(x0, yc - 7), ImVec2(x0 + 4.5f, yc + 7), kWhite, 1.5f); dl->AddRectFilled(ImVec2(x0 + 8.5f, yc - 7), ImVec2(x0 + 13, yc + 7), kWhite, 1.5f); }
+            else if (!loading) dl->AddTriangleFilled(ImVec2(x0, yc - 8), ImVec2(x0, yc + 8), ImVec2(x0 + 13, yc), kWhite);
+            spacedC(ImVec2(x0 + iw + ww / 2, yc), kWhite, word, 15.0f, 3.2f);
+        }
         if (gh2) ImGui::SetTooltip("%s", !inst ? why.c_str() : playing ? "pause" : ready ? "play: the music is written as it goes" : "the first time it loads the music model: about 15 seconds");
     }
     ImGui::PopStyleVar(2);
@@ -9885,6 +9991,7 @@ int main(int argc, char** argv) {
     if (getenv("AVA_SETTINGS")) gShowHealth = true;
     if (const char* t = getenv("AVA_CREATE_SHAPE")) gShapeOpen = atoi(t);
     if (getenv("AVA_CREATE_BUILD")) gBuildOpen = true;
+    if (const char* t = getenv("AVA_FEEL")) { gMagenta.noSave = true; gMagenta.feel = true; gMagenta.feelTurn = (float)atof(t) * 0.01745329f; }   // AVA_FEEL=<turn in degrees>: FEEL on for a screenshot, nothing saved
     if (const char* t = getenv("AVA_SH_VIEW")) gShView = std::min(2, std::max(0, atoi(t)));
     if (const char* t = getenv("AVA_CREATE_RIGHT")) gCreateRight = std::min(2, std::max(0, atoi(t)));
     if (getenv("AVA_MINI")) setMini(win, true);

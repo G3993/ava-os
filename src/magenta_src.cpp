@@ -728,7 +728,7 @@ void MagentaSrc::save() {
                 slots[i].preset.empty() ? slots[i].text : slots[i].preset.c_str());
     for (int i = 0; i < kSlots; i++) fprintf(f, "pos %d %.3f %.3f %.3f\n", i, slots[i].pos[0], slots[i].pos[1], slots[i].pos[2]);
     for (int i = 0; i < kSlots; i++) fprintf(f, "shape %d %d %.3f %d\n", i, slots[i].artic, slots[i].rot, slots[i].rotAxis);
-    fprintf(f, "space %.3f %.3f %.2f\nblend %g\nshdeg %g\ninfl %g %s\nkey %d %d\ngrid %g %g %g %g\n", yaw, pitch, turn, blendSec, shDeg, infl, inflId.c_str(), key, mode, reach, followSec, viewTilt, viewDepth);
+    fprintf(f, "space %.3f %.3f %.2f\nblend %g\nshdeg %g\ninfl %g %s\nkey %d %d\ngrid %g %g %g %g\nfeel %d %g %g\n", yaw, pitch, turn, blendSec, shDeg, infl, inflId.c_str(), key, mode, reach, followSec, viewTilt, viewDepth, (int)feel, feelTurn, feelDepth);
     for (int i = 0; i < kSlots; i++) if (slots[i].play || slots[i].text2[0] || slots[i].name[0])
         fprintf(f, "made %d %d %.3f |%s|%s\n", i, slots[i].play, slots[i].mix, slots[i].name, slots[i].text2);
     fclose(f);
@@ -760,6 +760,7 @@ void MagentaSrc::load() {
             else if (char ib[200] = {0}; sscanf(line, "infl %f %199s", &v, ib) >= 1 && std::strncmp(line, "infl ", 5) == 0) { infl = std::min(1.0f, std::max(0.0f, v)); setInfluence(ib); }
             else if (int kk, mm; sscanf(line, "key %d %d", &kk, &mm) == 2) { key = kk < -1 || kk > 11 ? -1 : kk; mode = mm < 0 || mm >= kModes ? 0 : mm; }
             else if (float g1, g2, g3, g4; sscanf(line, "grid %f %f %f %f", &g1, &g2, &g3, &g4) == 4) { reach = g1; followSec = g2; viewTilt = std::min(1.3f, std::max(0.15f, g3)); viewDepth = std::min(12.0f, std::max(2.2f, g4)); }
+            else if (float f1, f2; sscanf(line, "feel %d %f %f", &d, &f1, &f2) == 3) { feel = d != 0; feelTurn = std::min(3.1415927f, std::max(-3.1415927f, f1)); feelDepth = std::min(1.0f, std::max(0.0f, f2)); }
             else if (sscanf(line, "shdeg %f", &v) == 1) shDeg = std::min(8.0f, std::max(0.0f, v));
             else if (float mx; sscanf(line, "made %d %d %f |%n", &i, &d, &mx, &off) >= 3 && off > 0 && i >= 0 && i < kSlots) {
                 std::string rest = line + off;
