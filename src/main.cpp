@@ -3086,6 +3086,7 @@ static void magMood(int m) {
     gMagPick = 0; gShapeOpen = -1;
     gMagenta.commitPrompts(); gMagenta.save(); savePiece();
 }
+#ifdef __APPLE__
 static void magSetControl(int ctl, float v01) {
     gMagFlash[ctl] = glfwGetTime();
     if (ctl < 6) { gMagenta.slots[ctl].w = gMagenta.slots[ctl].target = v01; gMagScene = -1; }
@@ -3123,6 +3124,7 @@ static bool magMidi(const MidiEvent& e) {
     if (gMagKeys && (noteOn || noteOff) && e.a >= 48) { gMagenta.note(e.a, noteOn); return true; }
     return false;
 }
+#endif
 // ── Create: playing along (the LIVE page) ──
 // FOLLOW: the note the mic hears (one voice, one instrument) is held for the model like a key
 // on a keyboard, on top of the KEY's own notes, so it plays around what is being played.
@@ -7260,9 +7262,9 @@ static void drawMagentaBody(float w) {
         float T[9]; gMagenta.spaceMatrix(T);
         auto mul = [](const float* m, const float* p, float* q) { for (int r = 0; r < 3; r++) q[r] = m[r * 3] * p[0] + m[r * 3 + 1] * p[1] + m[r * 3 + 2] * p[2]; };
         auto mulT = [](const float* m, const float* p, float* q) { for (int r = 0; r < 3; r++) q[r] = m[r] * p[0] + m[3 + r] * p[1] + m[6 + r] * p[2]; };
-        // a point of the space (after the turn) on screen; near: 1 = towards you, -1 = away
-        auto proj = [&](const float* p, float* near) { float v[3]; mul(V, p, v); if (near) *near = -v[2]; return ImVec2(c.x + v[0] * R, c.y - v[1] * R); };
-        struct Dot { int k; ImVec2 s; float near; bool can; };
+        // a point of the space (after the turn) on screen; depth: 1 = towards you, -1 = away
+        auto proj = [&](const float* p, float* depth) { float v[3]; mul(V, p, v); if (depth) *depth = -v[2]; return ImVec2(c.x + v[0] * R, c.y - v[1] * R); };
+        struct Dot { int k; ImVec2 s; float depth; bool can; };
         Dot dots[MagentaSrc::kSlots]; int nd = 0;
         for (int k = 0; k < MagentaSrc::kSlots; k++) {
             const MagentaSrc::Slot& s = gMagenta.slots[k];
@@ -7270,11 +7272,11 @@ static void drawMagentaBody(float w) {
             float p[3] = {0, 0, 0};
             const bool can = gMagenta.shapes(k);
             if (can) gMagenta.placed(k, p);
-            Dot d; d.k = k; d.can = can; d.s = proj(p, &d.near);
+            Dot d; d.k = k; d.can = can; d.s = proj(p, &d.depth);
             dots[nd++] = d;
         }
         if (gMagPick < 0 || gMagPick >= MagentaSrc::kSlots || (gMagenta.slots[gMagPick].preset.empty() && !gMagenta.slots[gMagPick].text[0])) gMagPick = nd ? dots[0].k : 0;
-        { const int pk = gMagPick; std::sort(dots, dots + nd, [pk](const Dot& a, const Dot& b) { if ((a.k == pk) != (b.k == pk)) return b.k == pk; return a.near < b.near; }); }   // far ones first, the picked one on top
+        { const int pk = gMagPick; std::sort(dots, dots + nd, [pk](const Dot& a, const Dot& b) { if ((a.k == pk) != (b.k == pk)) return b.k == pk; return a.depth < b.depth; }); }   // far ones first, the picked one on top
 
         ImGui::SetCursorScreenPos(ImVec2(c.x - S / 2, o.y));
         ImGui::InvisibleButton("##space", ImVec2(S, S));
@@ -7347,8 +7349,8 @@ static void drawMagentaBody(float w) {
             const Dot& d = dots[i];
             const MagentaSrc::Slot& s = gMagenta.slots[d.k];
             const bool pick = d.k == gMagPick, hot = d.k == over || d.k == grab;
-            const float lvl = 0.45f + 0.55f * std::min(1.0f, s.w * 1.5f), dep = 0.75f + 0.25f * d.near;
-            const float r = (pick ? 6.5f : 5.0f) + 2.0f * d.near;
+            const float lvl = 0.45f + 0.55f * std::min(1.0f, s.w * 1.5f), dep = 0.75f + 0.25f * d.depth;
+            const float r = (pick ? 6.5f : 5.0f) + 2.0f * d.depth;
             if (d.can) {
                 float p[3]; gMagenta.placed(d.k, p);
                 const float fl[3] = {p[0], 0, p[2]};            // where it stands on the level ring: a line down to it reads the height
@@ -8097,15 +8099,15 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
             ImGui::InvisibleButton("##curve", ImVec2(cw + 18, ch + 18));
             const bool hv = ImGui::IsItemHovered();
             static int grab = -1;
-            int near = -1; float best = 15.0f * 15.0f;
-            if (hv) for (int i = 0; i < (int)gCurve.size(); i++) { const ImVec2 sp = at(gCurve[i]); const float d = (sp.x - io.MousePos.x) * (sp.x - io.MousePos.x) + (sp.y - io.MousePos.y) * (sp.y - io.MousePos.y); if (d < best) { best = d; near = i; } }
+            int hoveredPoint = -1; float best = 15.0f * 15.0f;
+            if (hv) for (int i = 0; i < (int)gCurve.size(); i++) { const ImVec2 sp = at(gCurve[i]); const float d = (sp.x - io.MousePos.x) * (sp.x - io.MousePos.x) + (sp.y - io.MousePos.y) * (sp.y - io.MousePos.y); if (d < best) { best = d; hoveredPoint = i; } }
             const float mt = clamp01((io.MousePos.x - q.x) / cw), mv = clamp01(1 - (io.MousePos.y - q.y) / ch);
-            if (ImGui::IsItemActivated()) grab = near;
-            if (hv && ImGui::IsMouseDoubleClicked(0) && near < 0 && gCurve.size() < 24) {
+            if (ImGui::IsItemActivated()) grab = hoveredPoint;
+            if (hv && ImGui::IsMouseDoubleClicked(0) && hoveredPoint < 0 && gCurve.size() < 24) {
                 size_t i = 0; while (i < gCurve.size() && gCurve[i].x < mt) i++;
                 gCurve.insert(gCurve.begin() + (long)i, ImVec2(mt, mv)); grab = (int)i; savePiece();
             }
-            if (hv && ImGui::IsMouseClicked(1) && near > 0 && near < (int)gCurve.size() - 1) { gCurve.erase(gCurve.begin() + near); grab = -1; savePiece(); }
+            if (hv && ImGui::IsMouseClicked(1) && hoveredPoint > 0 && hoveredPoint < (int)gCurve.size() - 1) { gCurve.erase(gCurve.begin() + hoveredPoint); grab = -1; savePiece(); }
             if (ImGui::IsItemActive() && grab >= 0 && grab < (int)gCurve.size()) {
                 gCurve[grab].y = mv;
                 if (grab > 0 && grab < (int)gCurve.size() - 1) gCurve[grab].x = std::min(gCurve[grab + 1].x - 0.03f, std::max(gCurve[grab - 1].x + 0.03f, mt));
@@ -8125,7 +8127,7 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
             for (int i = 0; i < (int)gCurve.size(); i++) {
                 const ImVec2 c2 = at(gCurve[i]);
                 const bool gone = started && gCurve[i].x < pt - 0.002f;
-                dl->AddCircleFilled(c2, i == near || i == grab ? 7.0f : 5.0f, gone ? K(0.55f) : P(255), 20);
+                dl->AddCircleFilled(c2, i == hoveredPoint || i == grab ? 7.0f : 5.0f, gone ? K(0.55f) : P(255), 20);
                 if (started && i == nextPt) dl->AddCircle(c2, 9.5f, K(0.85f), 24, 1.5f);          // where it is heading
             }
             if (started) {      // now
@@ -9944,7 +9946,9 @@ int main(int argc, char** argv) {
     gOut.jam = &gJam;
     loadLive();
     gOut.rec = &gRec;
+#ifdef __APPLE__
     { std::string d = appSupportFile("magenta"); mkdir(d.c_str(), 0755); gMagenta.setDirs(d); }
+#endif
     gMagenta.load();
     loadMagMidi();
     loadPiece();
@@ -11973,6 +11977,10 @@ static int runBedTest(const char* devName) {
 // the bed over Wi-Fi: find it, send it four seconds of silence, and see
 // whether it answers. Silent on purpose: nothing moves on the bed.
 static int runAirTest() {
+#ifndef __APPLE__
+    printf("SKIP: the Wi-Fi bed output is only available on macOS\n");
+    return 1;
+#else
     const OutDevice* bed = nullptr;
     std::vector<OutDevice> devs;
     for (int tries = 0; tries < 8 && !bed; tries++) {
@@ -11994,6 +12002,7 @@ static int runAirTest() {
     o.stop();
     printf("%s bed over Wi-Fi: the Pi %s\n", ok ? "PASS" : "FAIL", ok ? "is answering the stream" : "did not answer");
     return ok ? 0 : 1;
+#endif
 }
 
 // --apptaptest [bundle id] [seconds]: follow one app alone (Spotify by default)
