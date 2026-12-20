@@ -208,7 +208,7 @@ static int runMrt3Test(bool extended) {
     gMagenta.mic = &gJam;
     std::string why;
     if (!gMagenta.mrt3() || !gMagenta.installed(&why)) {
-        fprintf(stderr, "Set AVA_MRT3_PYTHON. %s\n", why.c_str());
+        fprintf(stderr, "Set AVA_MRT3=1 (or AVA_MRT3_PYTHON). %s\n", why.c_str());
         return 1;
     }
     gPiece.push_back({"Test", {}, 60});

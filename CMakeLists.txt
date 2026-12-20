@@ -67,6 +67,7 @@ if(APPLE)
     src/audio_out.cpp
     src/air_out.cpp
     src/mrt3_stream.cpp
+    src/a2a_stream.cpp
     ${AVA_WORKERS}
     src/capture_tap.mm
     src/audio_in.mm

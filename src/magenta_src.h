@@ -16,7 +16,7 @@
 #include <vector>
 
 class LiveJam;
-class Mrt3Stream;
+class Mrt3Backend;
 
 class MagentaSrc {
 public:
@@ -118,7 +118,10 @@ public:
     void placed(int i, float out[3]) const;                   // slot i after the turn: what is heard
 
     ~MagentaSrc();
-    bool mrt3() const { return !python_.empty(); }
+    bool mrt3() const { return mrt3_; }
+    bool mrt3Native() const { return native_; }      // Google's own engine in this process, not the Python worker
+    // 0 role (-2 follows the drums switch, -1 the model decides, 0..6) · 1 mirror 0..1 · 2 offset ms
+    void mrt3Param(int id, float v);
     const std::string& python() const { return python_; }
     std::string workerPath(const char* name) const;
     const LiveJam* mic = nullptr;
@@ -183,8 +186,10 @@ public:
 
 private:
     bool openLib();
-    std::string python_, lastStyle_;
-    Mrt3Stream* stream_ = nullptr;
+    std::string python_, lastStyle_, a2aLib_;
+    bool mrt3_ = false, native_ = false;
+    float mrt3P_[3] = {-2.0f, 0.0f, 60.0f};
+    Mrt3Backend* stream_ = nullptr;
     void pushMrt3(float dt);
     void pushParams();
     void pushWeights();

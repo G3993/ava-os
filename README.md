@@ -107,6 +107,16 @@ weights the tab says what is missing.
 
 ### Optional MRT3 with Cue (Apple Silicon)
 
+**Native engine.** With `libava_a2a.dylib` beside `libava_magenta.dylib` in
+`~/Library/Application Support/AVA OS/magenta`, MRT3 runs inside the app on the processor of
+Google's own "MRT3 - Hello A2A" app instead of the Python worker below, and `AVA_MRT3=1` is
+all a launch needs (`AVA_MRT3_BACKEND=python` keeps the worker). Build it in the Magenta
+RealTime tree, which includes this repository's `magenta/` folder:
+`cmake --build magenta-realtime/build --target ava_a2a`, then copy the library over.
+LIVE gains three controls: PLAYS (auto, or any of drums, bass, other), STYLE (the
+instruments, or what the mic hears) and OFFSET (how early its sound is let out, in ms).
+Cue's typed commands then use the system Python. The rest of this section is the worker.
+
 The usual launch still uses MRT2. To try the local audio-to-audio backend, build as above.
 Use a Python environment with MLX and `MagentaRTA2AMlxfn` (tested with Python 3.12 and
 `magenta-rt[mlx]==3.0.0`). In that environment, from the repository root:

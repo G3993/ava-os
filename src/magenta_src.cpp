@@ -34,6 +34,7 @@ void MagentaSrc::placed(int i, float out[3]) const {
 #include <nlohmann/json.hpp>
 #include "live_jam.h"
 #include "mrt3_stream.h"
+#include "a2a_stream.h"
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -211,7 +212,20 @@ void MagentaSrc::pushSpace(bool force, float dt) {
 
 void MagentaSrc::setDirs(const std::string& d) {
     dir_ = d;
-    if (const char* p = getenv("AVA_MRT3_PYTHON")) python_ = p;
+    // AVA_MRT3=1 (or the older AVA_MRT3_PYTHON) picks MRT3. It runs natively when
+    // libava_a2a.dylib is there; AVA_MRT3_BACKEND=python keeps the Python worker.
+    const char* py = getenv("AVA_MRT3_PYTHON");
+    const char* on = getenv("AVA_MRT3");
+    mrt3_ = (py && py[0]) || (on && on[0] && on[0] != '0');
+    python_ = py && py[0] ? py : "/usr/bin/python3";      // Cue's rules need nothing but the standard library
+    if (mrt3_) {
+        std::string b = bundledLib();
+        const size_t cut = b.rfind('/');
+        b = cut == std::string::npos ? "" : b.substr(0, cut) + "/libava_a2a.dylib";
+        a2aLib_ = !b.empty() && exists(b) ? b : d + "/libava_a2a.dylib";
+        const char* be = getenv("AVA_MRT3_BACKEND");
+        native_ = exists(a2aLib_) && !(be && !strcmp(be, "python"));
+    }
     if (mrt3()) {
         dir_ += "/mrt3"; // separate generated assets and instrument session
         mkdir(dir_.c_str(), 0755);
@@ -231,6 +245,15 @@ bool MagentaSrc::installed(std::string* why) {
         const char* home = getenv("MAGENTA_HOME");
         const std::string root = (home ? std::string(home) + "/magenta-rt-v3" : magentaHome())
                                + "/models/mrt3_base/mrt3_base";
+        if (native_) {
+            const std::string res = (home ? std::string(home) + "/magenta-rt-v3" : magentaHome()) + "/resources";
+            if (!exists(root + ".mlxfn") || !exists(root + "_state.safetensors")) {
+                if (why) *why = "Download mrt3_base with mrt models download mrt3_base";
+            } else if (!exists(res + "/spectrostream/spectrostream_encoder_step.mlxfn") || !exists(res + "/musiccoca")) {
+                if (why) *why = "The Magenta resources are missing: run mrt models init";
+            } else return true;
+            return false;
+        }
         if (python_[0] != '/' || access(python_.c_str(), X_OK) != 0) {
             if (why) *why = "Set AVA_MRT3_PYTHON to the full path of your Magenta Python";
         } else if (!exists(workerPath("mrt3_worker.py"))) {
@@ -326,11 +349,14 @@ void MagentaSrc::power(bool on) {
             loadAxes();
             baseStale_ = wantCommit_ = true;
             lastStyle_.clear();
-            stream_ = new Mrt3Stream;
-            const auto script = workerPath("mrt3_worker.py");
+            const char* home = getenv("MAGENTA_HOME");
+            const std::string a = native_ ? a2aLib_ : python_;
+            const std::string b = native_ ? (home ? std::string(home) + "/magenta-rt-v3" : magentaHome()) : workerPath("mrt3_worker.py");
+            if (native_) stream_ = new A2aStream; else stream_ = new Mrt3Stream;
             state_.store(Loading);
-            worker_ = std::thread([this, script] {
-                bool ok = stream_->open(python_, script, msg_);
+            worker_ = std::thread([this, a, b] {
+                bool ok = stream_->open(a, b, msg_);
+                if (ok) for (int i = 0; i < 3; i++) stream_->setParam(i, mrt3P_[i]);
                 state_.store(ok ? Ready : Failed);
             });
             return;
@@ -641,6 +667,12 @@ void MagentaSrc::pushWeights() {
     } else api.set_weights(h_, nw, kSlots);
 }
 
+void MagentaSrc::mrt3Param(int id, float v) {
+    if (id < 0 || id > 2) return;
+    mrt3P_[id] = v;
+    if (stream_ && state_.load() == Ready) stream_->setParam(id, v);
+}
+
 // Build a control snapshot on the UI thread. No JSON or Python on the mixer.
 void MagentaSrc::pushMrt3(float dt) {
     pushSpace(wantCommit_, dt);
@@ -695,7 +727,7 @@ void MagentaSrc::tick(float dt) {
     if (stream_) {
         if (stream_->failed.load()) {
             pause();
-            msg_ = "MRT3 stopped. Check the Python environment and press Play to retry.";
+            msg_ = native_ ? "MRT3 stopped. Press Play to retry." : "MRT3 stopped. Check the Python environment and press Play to retry.";
             state_.store(Failed);
             return;
         }
@@ -890,6 +922,7 @@ void MagentaSrc::load() {
 #else  // not Apple Silicon: the panel explains, nothing runs
 
 MagentaSrc::~MagentaSrc() {}
+void MagentaSrc::mrt3Param(int, float) {}
 void MagentaSrc::setDirs(const std::string& d) { dir_ = d; }
 bool MagentaSrc::installed(std::string* why) { if (why) *why = "Create needs an Apple Silicon Mac"; return false; }
 bool MagentaSrc::openLib() { return false; }
