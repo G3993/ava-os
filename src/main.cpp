@@ -8027,19 +8027,8 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
             ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 22.0f);
             ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
             ImGui::SetCursorScreenPos(ImVec2(x0, y));
-            {   // play, and start over: here at the top, where the composition is
-                const float nr = 11.0f;                             // start over (play is the one pill at the bottom of the page)
-                const ImVec2 nc(x0 + nr, y + 22);
-                ImGui::SetCursorScreenPos(ImVec2(nc.x - nr, nc.y - nr));
-                if (ImGui::InvisibleButton("##cnew", ImVec2(2 * nr, 2 * nr))) { pieceSeek(0); if (ready) gMagenta.restart(); }
-                const bool nh = ImGui::IsItemHovered();
-                dl->AddCircleFilled(nc, nr, IM_COL32(255, 255, 255, nh ? 30 : 16), 40); dl->AddCircle(nc, nr, kLine, 40);
-                dl->PathArcTo(nc, 4.8f, -0.6f, 4.3f, 24); dl->PathStroke(K(0.9f), 0, 1.4f);
-                { const ImVec2 e(nc.x + 4.8f * std::cos(-0.6f), nc.y + 4.8f * std::sin(-0.6f)); dl->AddTriangleFilled(ImVec2(e.x - 3.6f, e.y - 1.6f), ImVec2(e.x + 2, e.y - 2.8f), ImVec2(e.x + 0.8f, e.y + 2.4f), K(0.9f)); }
-                if (nh) ImGui::SetTooltip("start over: a new take, from the beginning");
-                ImGui::SetCursorScreenPos(ImVec2(x0 + 2 * nr + 12, y));
-            }
-            ImGui::SetNextItemWidth(iw - (2 * 11.0f + 12));
+            // (start over lives in the bottom bar, beside the time)
+            ImGui::SetNextItemWidth(iw);
             static char jb[160]; static std::string jbOf = "\x01";
             { const std::string cur = js.preset.empty() ? js.text : ""; if (cur != jbOf) { jbOf = cur; snprintf(jb, sizeof jb, "%s", cur.c_str()); } }
             ImGui::InputTextWithHint("##cdesc", "Describe the journey...", jb, sizeof jb);
