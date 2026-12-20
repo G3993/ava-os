@@ -41,7 +41,18 @@ public:
         micPeak.store(std::max(pk, micPeak.load(std::memory_order_relaxed) * 0.9f), std::memory_order_relaxed);
     }
     long long micFrames() const { return micW_.load(std::memory_order_acquire); }
-    // the last `n` samples of the mic, both sides summed (zeros where nothing has been heard yet)
+    // Called only on the audio thread immediately after pushMic, before the
+    // next block can overwrite these dry samples. No monitor or model return.
+    void dryStereo(float* l, float* r, int n) const {
+        const long long end = micW_.load(std::memory_order_relaxed);
+        for (int i = 0; i < n; ++i) {
+            const long long t = end - n + i;
+            if (t < 0) { l[i] = r[i] = 0; continue; }
+            const size_t p = 2 * (size_t)(t % kMicN);
+            l[i] = mic_[p]; r[i] = mic_[p + 1];
+        }
+    }
+    // Both sides summed, with zeroes before any input was heard.
     void micMono(float* out, int n) const {
         const long long w = micW_.load(std::memory_order_acquire);
         for (int i = 0; i < n; i++) {

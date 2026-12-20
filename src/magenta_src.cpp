@@ -31,6 +31,9 @@ void MagentaSrc::placed(int i, float out[3]) const {
 
 #if defined(__APPLE__) && defined(__arm64__)
 #include <dlfcn.h>
+#include <nlohmann/json.hpp>
+#include "live_jam.h"
+#include "mrt3_stream.h"
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -200,15 +203,43 @@ void MagentaSrc::pushSpace(bool force, float dt) {
             if (d2 < 1e-7) { if (moving_[i]) { std::memcpy(c, e, sizeof e); moving_[i] = false; } else if (!force) continue; }
             else { for (int j = 0; j < kEmb; j++) c[j] += (e[j] - c[j]) * k; moving_[i] = true; }
         }
-        api.set_embedding(h_, i, sent_[i].data());
+        if (h_) api.set_embedding(h_, i, sent_[i].data());
         any = true;
     }
-    if (any && !force && haveNw_) api.set_weights(h_, nw_, kSlots);
+    if (h_ && any && !force && haveNw_) api.set_weights(h_, nw_, kSlots);
 }
 
-void MagentaSrc::setDirs(const std::string& d) { dir_ = d; }
+void MagentaSrc::setDirs(const std::string& d) {
+    dir_ = d;
+    if (const char* p = getenv("AVA_MRT3_PYTHON")) python_ = p;
+    if (mrt3()) {
+        dir_ += "/mrt3"; // separate generated assets and instrument session
+        mkdir(dir_.c_str(), 0755);
+    }
+}
+
+std::string MagentaSrc::workerPath(const char* name) const {
+    char buf[4096]; uint32_t size = sizeof buf;
+    if (_NSGetExecutablePath(buf, &size) != 0) return {};
+    std::string path(buf);
+    return path.substr(0, path.rfind('/')) + "/../Resources/" + name;
+}
 
 bool MagentaSrc::installed(std::string* why) {
+    if (mrt3()) {
+        // magenta-rt 3.x treats MAGENTA_HOME as the parent of magenta-rt-v3.
+        const char* home = getenv("MAGENTA_HOME");
+        const std::string root = (home ? std::string(home) + "/magenta-rt-v3" : magentaHome())
+                               + "/models/mrt3_base/mrt3_base";
+        if (python_[0] != '/' || access(python_.c_str(), X_OK) != 0) {
+            if (why) *why = "Set AVA_MRT3_PYTHON to the full path of your Magenta Python";
+        } else if (!exists(workerPath("mrt3_worker.py"))) {
+            if (why) *why = "Missing bundled MRT3 worker";
+        } else if (!exists(root + ".mlxfn") || !exists(root + "_state.safetensors")) {
+            if (why) *why = "Download mrt3_base with mrt models download mrt3_base";
+        } else return true;
+        return false;
+    }
     std::string lib = exists(bundledLib()) ? bundledLib() : dir_ + "/libava_magenta.dylib";
     if (!exists(lib)) { if (why) *why = "the music model's library is not installed (libava_magenta.dylib)"; return false; }
     if (!exists(modelPath())) { if (why) *why = "the model is not downloaded: run `mrt models init` and `mrt models download mrt2_base`"; return false; }
@@ -289,6 +320,21 @@ void MagentaSrc::power(bool on) {
     if (on) {
         if (state_.load() == Loading || state_.load() == Ready) return;
         if (worker_.joinable()) worker_.join();
+        if (mrt3()) {
+            if (stream_) { stream_->close(); delete stream_; stream_ = nullptr; }
+            if (!installed(&msg_)) { state_.store(Failed); return; }
+            loadAxes();
+            baseStale_ = wantCommit_ = true;
+            lastStyle_.clear();
+            stream_ = new Mrt3Stream;
+            const auto script = workerPath("mrt3_worker.py");
+            state_.store(Loading);
+            worker_ = std::thread([this, script] {
+                bool ok = stream_->open(python_, script, msg_);
+                state_.store(ok ? Ready : Failed);
+            });
+            return;
+        }
         if (!openLib()) { state_.store(Failed); return; }
         if (!axesOk_) loadAxes();
         state_.store(Loading);
@@ -323,6 +369,7 @@ void MagentaSrc::power(bool on) {
     playing_.store(false);
     while (inRead_.load()) usleep(500);
     if (worker_.joinable()) worker_.join();
+    if (stream_) { stream_->close(); delete stream_; stream_ = nullptr; }
     if (h_) { api.stop(h_); api.destroy(h_); h_ = nullptr; }
     held_.store(0);
     std::memset(noteOn_, 0, sizeof noteOn_);
@@ -333,7 +380,12 @@ void MagentaSrc::play() {
     if (state_.load() != Ready || playing_.load()) return;
     // while the model listens to a recording it starts itself when it is done:
     // asking it to start now would only hold this (the UI) thread until then
-    if (!listening_.load()) api.start(h_);
+    if (stream_) {
+        if (baseStale_) { for (int i = 0; i < kSlots; ++i) loadBase(i); baseStale_ = false; }
+        pushMrt3(0);
+        stream_->start();
+    }
+    else if (!listening_.load()) api.start(h_);
     refreshT_ = 0;
     playing_.store(true);
 }
@@ -341,9 +393,13 @@ void MagentaSrc::pause() {
     if (!playing_.load()) return;
     playing_.store(false);
     while (inRead_.load()) usleep(500);
+    if (stream_) stream_->stop();
     if (h_ && !listening_.load()) api.stop(h_);
 }
-void MagentaSrc::restart() { if (state_.load() == Ready && h_) api.reset(h_); }
+void MagentaSrc::restart() {
+    if (state_.load() != Ready) return;
+    if (stream_) stream_->reset(); else if (h_) api.reset(h_);
+}
 
 void MagentaSrc::slotRecording(int i, const std::string& id) {
     if (i < 0 || i >= kSlots) return;
@@ -382,7 +438,7 @@ bool MagentaSrc::hasPassage(const std::string& id) {
     { std::lock_guard<std::mutex> lk(learnMx_); for (auto& pg : passages_) if (pg.first == id) return true; }
     return exists(dir_ + "/" + id + ".prefill.f32");
 }
-bool MagentaSrc::canLearn() const { return lib_ ? api.embed_audio != nullptr : true; }   // not opened yet: find out on load
+bool MagentaSrc::canLearn() const { return !mrt3() && (!lib_ || api.embed_audio != nullptr); }   // not opened yet: find out on load
 std::string MagentaSrc::takeLearned() {
     std::string id; int slot = -1;
     { std::lock_guard<std::mutex> lk(learnMx_); id.swap(learnedId_); slot = learnedSlot_; learnedSlot_ = -1; }
@@ -521,11 +577,11 @@ void MagentaSrc::continueFromFile(const std::string& path) {
 }
 
 void MagentaSrc::note(int n, bool on) {
-    if (n < 0 || n > 127 || state_.load() != Ready || !h_) return;
+    if (n < 0 || n > 127 || state_.load() != Ready || (!h_ && !stream_)) return;
     if (noteOn_[n] == on) return;
     noteOn_[n] = on;
     held_.fetch_add(on ? 1 : -1);
-    if (on || !keyNote_[n]) api.note(h_, n, on ? 1 : 0);      // a note that also holds the key stays down
+    if (h_ && (on || !keyNote_[n])) api.note(h_, n, on ? 1 : 0);      // a note that also holds the key stays down
 }
 void MagentaSrc::allNotesOff() {
     std::memset(noteOn_, 0, sizeof noteOn_);
@@ -585,6 +641,32 @@ void MagentaSrc::pushWeights() {
     } else api.set_weights(h_, nw, kSlots);
 }
 
+// Build a control snapshot on the UI thread. No JSON or Python on the mixer.
+void MagentaSrc::pushMrt3(float dt) {
+    pushSpace(wantCommit_, dt);
+    nlohmann::json active = nlohmann::json::array();
+    for (int i = 0; i < kSlots; ++i) {
+        auto& s = slots[i];
+        lastW_[i] = s.w * playG_[i];
+        if (lastW_[i] <= 0 || (!s.text[0] && !hasBase_[i])) continue;
+        nlohmann::json row = {{"weight", std::min(1.f, lastW_[i])}};
+        if (hasBase_[i] && sentOk_[i]) row["embedding"] = sent_[i];
+        else {
+            row["text"] = s.text;
+            if (s.text2[0]) { row["text2"] = s.text2; row["mix"] = s.mix; }
+        }
+        active.push_back(std::move(row));
+    }
+    wantCommit_ = false;
+    if (active.empty()) {
+        if (!lastStyle_.empty()) return; // like MRT2, hold the last blend
+        active.push_back({{"text", "soft instrumental music"}, {"weight", 1}});
+    }
+    std::string style = nlohmann::json({{"slots", active}, {"drums", drums}}).dump(
+        -1, ' ', false, nlohmann::json::error_handler_t::replace);
+    if (style != lastStyle_) { stream_->setStyle(style); lastStyle_ = style; }
+}
+
 void MagentaSrc::tick(float dt) {
     // faders glide to where a scene (or a hand) put them
     const float step = dt / std::max(0.05f, glideSec);
@@ -609,7 +691,22 @@ void MagentaSrc::tick(float dt) {
         playG_[i] += (tg - playG_[i]) * std::min(1.0f, dt * rate);
     }
     if (baseStale_) { baseStale_ = false; for (int i = 0; i < kSlots; i++) loadBase(i); }   // so the panel knows what can be shaped before the model is loaded
-    if (state_.load() != Ready || !h_) return;
+    if (state_.load() != Ready) return;
+    if (stream_) {
+        if (stream_->failed.load()) {
+            pause();
+            msg_ = "MRT3 stopped. Check the Python environment and press Play to retry.";
+            state_.store(Failed);
+            return;
+        }
+        ahead = stream_->ahead.load();
+        dropped = stream_->dropped.load();
+        frameMs = stream_->frameMs.load();
+        pushT_ += dt;
+        if (pushT_ >= 0.1f || wantCommit_) { pushMrt3(pushT_); pushT_ = 0; }
+        return;
+    }
+    if (!h_) return;
     // gaps: the times the sound ran out while it was being heard, since play was
     // pressed (the library counts them; filling up at the start is not one)
     int raw = 0;
@@ -644,8 +741,12 @@ bool MagentaSrc::readCb(void* self, float* L, float* R, int n) {
     if (!m->playing_.load(std::memory_order_relaxed)) return false;
     m->inRead_.store(true);
     bool ok = false;
-    if (m->playing_.load() && m->h_) {
-        api.read(m->h_, L, R, n);
+    if (m->playing_.load() && (m->stream_ || m->h_)) {
+        if (m->stream_) {
+            if (m->mic && m->guide.load()) m->mic->dryStereo(L, R, n);
+            else { std::fill_n(L, n, 0.f); std::fill_n(R, n, 0.f); }
+            m->stream_->read(L, R, n);
+        } else api.read(m->h_, L, R, n);
         float pk = 0;
         for (int i = 0; i < n; i++) { float a = std::fabs(L[i]) + std::fabs(R[i]); if (a > pk) pk = a; }
         if (n > 0) {

@@ -104,3 +104,81 @@ weights the tab says what is missing.
 - MIDI defaults: CC 77-82 the six faders, 83 wander, 84 level, 13/14 hold to sources/notes,
   notes 24-31 the eight scenes, notes 48+ the harmony. Learn rebinds any of them.
 - `AVA_MAGENTA_AUTOPLAY=1` loads and plays on launch and logs level and timing to stderr.
+
+### Optional MRT3 with Cue (Apple Silicon)
+
+The usual launch still uses MRT2. To try the local audio-to-audio backend, build as above.
+Use a Python environment with MLX and `MagentaRTA2AMlxfn` (tested with Python 3.12 and
+`magenta-rt[mlx]==3.0.0`). In that environment, from the repository root:
+
+```sh
+mrt models init
+mrt models download mrt3_base
+export AVA_MRT3_PYTHON="$(command -v python)"
+"$AVA_MRT3_PYTHON" -B tools/prepare_mrt3_styles.py
+# Optional for a local Cue checkout containing src/cue_harness:
+# export AVA_CUE_HOME="/absolute/path/to/cue"
+app="build/AVA OS.app/Contents/MacOS/AVA OS"
+AVA_MODE=2 "$app"
+```
+
+After building and downloading the weights, you can also double-click
+`tools/launch_mrt3.command`. It looks for Python in the repository's `.venv` or
+`~/Jammer/.venv`, checks for a local Cue checkout at `~/cue`, and prepares missing styles.
+
+The preparation step generates the built-in styles, grid axes and articulations under
+`~/Library/Application Support/AVA OS/magenta/mrt3`. It reads the public catalog in
+`src/main.cpp`. Keep styles, session files, model weights and recordings outside Git.
+MRT3 has its own instrument session, arrangement and LIVE preferences. It uses the standard
+`~/Documents/Magenta/magenta-rt-v3` model directory. It does not require the MRT2 dylib.
+
+In **Artifact → Create**, press **PLAY**. **LIVE → FOLLOW** opts into sending the dry mic to
+the local model and starts the mic if needed. FOLLOW starts off on every launch. With it off
+the model receives silence. HEAR controls direct monitoring and FEEL controls the mic's
+separate path into the zone engine. Use headphones to keep speaker audio out of the mic.
+The note display is a tuner. MRT3 gets audio, including timing and chords. MIDI keys and
+pads can gate TOUCH, but do not supply pitch instructions. Key steering, MIRROR, file
+continuation and Spotify learning remain on the MRT2 path.
+
+Type one direction in the Cue field and press Return. The local command rules run through
+`cue_harness` when installed, with the same vocabulary available standalone. There is no
+speech transcription or remote language model. The director sees catalog names and current
+controls. Private parts use numbered aliases. Manual edits supersede pending requests.
+Cue cannot change bed settings, output routing or the headphone CUE control.
+
+| Try in Forest Morning | Result |
+| --- | --- |
+| Bring in the percussion | Raise the existing part from zero and enable drums. |
+| Add a low cello | Put a built-in sound in the first free slot. |
+| Set cello to 65% | Set relative style weight. |
+| Let it come in waves | Change when the selected part contributes. |
+| Make cello more intense | Move one step on the grid. |
+| Pluck it | Change articulation. |
+| Increase intensity | Bend the upcoming journey, affecting style and loudness. |
+| Loop four bars | Grab generated stereo into a free LIVE loop. Eight bars also works. |
+| Set loop one to half | Set recorded loop gain to 50%. |
+
+Instrument weights combine with the journey description into **one generated stereo mix**.
+A zero weight removes that prompt's influence. A sound can persist in the music. If all
+weights reach zero the last blend is held. Loop levels control recorded audio directly.
+The bed still responds to the resulting mix. A loop uses a two-second bar if tempo is unclear.
+
+The bundled helper exchanges 40 ms blocks of 48 kHz stereo over a private socket. The mixer
+uses bounded queues and waits for eight generated blocks before playback. This adds audible
+latency. A gap triggers another prefill. Check Low Power Mode if generation falls behind.
+
+To test without starting the tap, a mic or an output device, use the same shell as above:
+
+```sh
+"$AVA_MRT3_PYTHON" -B magenta/test_cue_director.py
+"$AVA_MRT3_PYTHON" -B magenta/test_mrt3_worker.py
+"$AVA_MRT3_PYTHON" -B magenta/mrt3_worker.py --selftest
+"$app" --mrt3test
+```
+
+The comparison repeats a synthetic take, then varies the guide pitch and style weights
+separately. The app test requires the prepared styles. It submits all eight actions during
+14 seconds of paced callbacks and checks the audio, controls and loop gain. Pass
+`--mrt3test --long` for a full minute. The test starts with FOLLOW off and enables the
+synthetic input after 2.5 seconds. Neither test
+evaluates the musical result by ear or the response of a physical bed.

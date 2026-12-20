@@ -55,6 +55,8 @@ set(AVA_COMMON_SRC
   src/shaderhost.cpp)
 
 if(APPLE)
+  set(AVA_WORKERS magenta/mrt3_worker.py magenta/cue_director.py)
+  set_source_files_properties(${AVA_WORKERS} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
   set(AVA_ICON "${CMAKE_SOURCE_DIR}/assets/AVA OS.icns")
   set(AVA_FONT "${CMAKE_SOURCE_DIR}/assets/Coolvetica.ttf")
   set_source_files_properties(${AVA_ICON} ${AVA_FONT} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
@@ -64,6 +66,8 @@ if(APPLE)
     ${AVA_FONT}
     src/audio_out.cpp
     src/air_out.cpp
+    src/mrt3_stream.cpp
+    ${AVA_WORKERS}
     src/capture_tap.mm
     src/audio_in.mm
     src/file_dialog.mm
@@ -72,6 +76,10 @@ if(APPLE)
     src/mac_fullscreen.mm
     src/spotify_mac.mm
     src/video_src.mm)
+  # Re-sign when only a bundled helper changed, including incremental builds.
+  foreach(worker IN LISTS AVA_WORKERS)
+    set_property(TARGET AVAOS APPEND PROPERTY LINK_DEPENDS "${CMAKE_SOURCE_DIR}/${worker}")
+  endforeach()
   set_source_files_properties(src/spotify_mac.mm src/video_src.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
   target_compile_definitions(AVAOS PRIVATE GL_SILENCE_DEPRECATION
     AVA_ASSETS_DIR="${CMAKE_SOURCE_DIR}/assets")
@@ -106,7 +114,7 @@ if(APPLE)
   set(AVA_SIGN_IDENTITY "AVA Dev" CACHE STRING "code signing identity for local builds")
   set(AVA_SIGN_KEYCHAIN_PW "" CACHE STRING "password of that keychain, if it has to be unlocked first (kept in your own build cache, not in the repo)")
   add_custom_command(TARGET AVAOS POST_BUILD
-    COMMAND /bin/sh -c "security unlock-keychain -p \"${AVA_SIGN_KEYCHAIN_PW}\" \"$HOME/Library/Keychains/ava-dev.keychain-db\" 2>/dev/null; codesign --force --deep --sign \"${AVA_SIGN_IDENTITY}\" \"$<TARGET_BUNDLE_DIR:AVAOS>\" 2>/dev/null || true"
+    COMMAND /bin/sh -c "security unlock-keychain -p \"${AVA_SIGN_KEYCHAIN_PW}\" \"$HOME/Library/Keychains/ava-dev.keychain-db\" 2>/dev/null; codesign --force --deep --sign \"${AVA_SIGN_IDENTITY}\" \"$<TARGET_BUNDLE_DIR:AVAOS>\" 2>/dev/null || codesign --force --sign - \"$<TARGET_BUNDLE_DIR:AVAOS>\""
     VERBATIM)
 elseif(WIN32)
   enable_language(RC)

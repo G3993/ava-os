@@ -11,18 +11,26 @@ POLES = [
     ("still, sustained, slow, calm drone", "rhythmic, pulsing, fast, energetic"),          # y: motion
     ("acoustic, organic, close, dry, intimate", "electronic, synthetic, vast reverberant space"),  # z: material and space
 ]
-mc = musiccoca.MusicCoCa()
-E = lambda t: np.asarray(mc.embed(t, True, True, 0), dtype=np.float32).reshape(-1)
-axes = np.stack([E(b) - E(a) for a, b in POLES]).astype(np.float32)
-assert axes.shape == (3, 768), axes.shape
-axes.tofile(os.path.join(OUT, "axes.f32"))
-print("axes.f32 written; lengths", [float(np.linalg.norm(a)) for a in axes])
-n = [a / np.linalg.norm(a) for a in axes]
-print("axis cosines", float(n[0] @ n[1]), float(n[0] @ n[2]), float(n[1] @ n[2]))
 # how an instrument is played: each way as its difference from the average of them all
 PLAYED = ["bowed, long sustained legato notes", "plucked, short staccato notes", "struck, percussive hard attacks",
           "slow swelling crescendos, fading in and out", "gliding pitch, portamento slides between notes"]
-A = np.stack([E(p) for p in PLAYED])
-A = (A - A.mean(axis=0)).astype(np.float32)
-A.tofile(os.path.join(OUT, "artic.f32"))
-print("artic.f32 written; lengths", [float(np.linalg.norm(a)) for a in A])
+
+
+def write_axes(mc, out):
+    def embed(text):
+        return np.asarray(mc.embed(text, True, True, 0), dtype=np.float32).reshape(-1)
+
+    axes = np.stack([embed(b) - embed(a) for a, b in POLES])
+    artic = np.stack([embed(p) for p in PLAYED])
+    artic -= artic.mean(axis=0)
+    for filename, values, count in (("axes.f32", axes, 3), ("artic.f32", artic, 5)):
+        if values.shape != (count, 768) or not np.isfinite(values).all():
+            raise ValueError(f"Invalid MusicCoCa vectors for {filename}")
+        values.tofile(os.path.join(out, filename))
+        print(filename, "written, lengths", [float(np.linalg.norm(a)) for a in values])
+    n = [a / np.linalg.norm(a) for a in axes]
+    print("axis cosines", float(n[0] @ n[1]), float(n[0] @ n[2]), float(n[1] @ n[2]))
+
+
+if __name__ == "__main__":
+    write_axes(musiccoca.MusicCoCa(), OUT)
