@@ -9133,7 +9133,7 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
         dl->AddCircleFilled(ImVec2(M + 18, yc), rec ? 8.0f + 1.5f * (float)std::sin(glfwGetTime() * 5.0) : 7.0f, IM_COL32(240, 84, 76, ready || rec ? 255 : 90), 24);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip(rec ? "stop and save the set" : "record a full set: the music and all five sections, one file each, ready for Play");
         char tm[40]; snprintf(tm, sizeof tm, "%d:%02d / %d:%02d", (int)gPieceT / 60, (int)gPieceT % 60, (int)len / 60, (int)len % 60);
-        text(ImVec2(M + 52, yc - 16), K(0.95f), tm, 15.5f);
+        text(ImVec2(M + 52, yc - 9), K(0.95f), tm, 15.5f);      // on the bar's centre line, with the dot, the scrubber, the mic and play
         {
             char line[200]; std::string why;
             if (rec) { const int rs = (int)gRec.seconds(); snprintf(line, sizeof line, "recording %d:%02d", rs / 60, rs % 60); }
@@ -9146,14 +9146,24 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
             }
             else if (!gMagRecMsg.empty()) snprintf(line, sizeof line, "%s", gMagRecMsg.c_str());
             else snprintf(line, sizeof line, "%s", st == MagentaSrc::Off ? "" : gMagenta.status().c_str());
-            dl->PushClipRect(ImVec2(M + 52, yc), ImVec2(W_ - M - 270, yc + 30), true);
-            text(ImVec2(M + 52, yc + 6), K(0.45f), line, 12.0f);
+            dl->PushClipRect(ImVec2(M + 52, yc + 12), ImVec2(W_ - M - 270, yc + 34), true);
+            text(ImVec2(M + 52, yc + 15), K(0.45f), line, 12.0f);
             dl->PopClipRect();
         }
         const float gw = 240, gh = 56, gx = W_ - M - gw;
         float v = (float)(gPieceT / len);
-        const float sx = M + 190, sw = gx - 44 - 56 - sx;
-        if (slider("##cpos", ImVec2(sx, yc - 8), sw, &v)) pieceSeek(v * len);
+        {   // start over, beside the time
+            const float nr = 14.0f; const ImVec2 nc(M + 196, yc);
+            ImGui::SetCursorScreenPos(ImVec2(nc.x - 18, nc.y - 18));
+            if (ImGui::InvisibleButton("##cnew2", ImVec2(36, 36))) { pieceSeek(0); if (ready) gMagenta.restart(); }
+            const bool nh = ImGui::IsItemHovered();
+            dl->AddCircleFilled(nc, nr, IM_COL32(255, 255, 255, nh ? 30 : 16), 40); dl->AddCircle(nc, nr, kLine, 40);
+            dl->PathArcTo(nc, 5.6f, -0.6f, 4.3f, 24); dl->PathStroke(K(0.9f), 0, 1.5f);
+            { const ImVec2 e(nc.x + 5.6f * std::cos(-0.6f), nc.y + 5.6f * std::sin(-0.6f)); dl->AddTriangleFilled(ImVec2(e.x - 4.0f, e.y - 1.8f), ImVec2(e.x + 2.2f, e.y - 3.1f), ImVec2(e.x + 0.9f, e.y + 2.7f), K(0.9f)); }
+            if (nh) ImGui::SetTooltip("start over: a new take, from the beginning");
+        }
+        const float sx = M + 236, sw = gx - 44 - 56 - sx;
+        if (slider("##cpos", ImVec2(sx, yc), sw, &v)) pieceSeek(v * len);
         {   // MIC: a voice or an instrument with the model's music. Right-click: the LIVE page (follow, mirror, loops, cue)
             const ImVec2 mc(gx - 46, yc);
             ImGui::SetCursorScreenPos(ImVec2(mc.x - 18, mc.y - 18));
