@@ -101,14 +101,15 @@ bool SystemTap::start(StereoRing* ring) {
         }
 
         // told when an app opens or closes its sound, so a one-app tap can follow it
+        static std::atomic<SystemTap*> all[4];      // every tap of the app, alive until exit
+        for (auto& a : all) { SystemTap* at = a.load(); if (at == this) break; SystemTap* none = nullptr; if (!at && a.compare_exchange_strong(none, this)) break; }
         static dispatch_once_t once;
         dispatch_once(&once, ^{
             AudioObjectPropertyAddress la = {kAudioHardwarePropertyProcessObjectList,
                                              kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
-            SystemTap* me = this;   // the app's one tap, alive until exit
             AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &la,
                 dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
-                ^(UInt32, const AudioObjectPropertyAddress*) { me->procsChanged.store(true); });
+                ^(UInt32, const AudioObjectPropertyAddress*) { for (auto& a : all) if (SystemTap* t = a.load()) t->procsChanged.store(true); });
         });
 
         CATapDescription* desc = nil;
@@ -143,7 +144,7 @@ bool SystemTap::start(StereoRing* ring) {
         NSDictionary* aggDesc = @{
             @(kAudioAggregateDeviceNameKey): @"AVA Tap Aggregate",
             @(kAudioAggregateDeviceUIDKey):
-                [NSString stringWithFormat:@"com.avartifacts.tapagg.%d", getpid()],
+                [NSString stringWithFormat:@"com.avartifacts.tapagg.%d.%p", getpid(), (void*)this],
             @(kAudioAggregateDeviceIsPrivateKey): @YES,
             @(kAudioAggregateDeviceTapAutoStartKey): @YES,
             @(kAudioAggregateDeviceTapListKey): @[@{

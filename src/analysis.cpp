@@ -276,6 +276,29 @@ void StreamAnalyzer::updateTempo() {
         float cur = out.bpm.load();
         out.bpm.store(cur * 0.6f + bpm * 0.4f);
     }
+    {   // the tempo as it is shown: read over many beats, so it lands between the hops, and only when the beat is steady
+        auto ac = [&](int lag) { float a = 0; for (int i = 0; i + lag < n; i++) a += h[i] * h[i + lag]; return a / (float)(n - lag); };
+        const float r0 = ac(0); float conf = 0, val = 0;
+        if (best > 0 && r0 > 1e-12f) {
+            float lagF = (float)bestLag;
+            for (int m = 1; m <= 8; m *= 2) {
+                const int c = (int)std::lround(lagF * m), w = std::max(1, m); if (c + w + 2 >= n * 2 / 3) break;
+                int at = c; float pk = -1e30f; for (int l = c - w; l <= c + w; l++) { const float a = ac(l); if (a > pk) { pk = a; at = l; } }
+                const float a = ac(at - 1), b = pk, d = ac(at + 1), den = a - 2 * b + d; const float off = den < -1e-20f ? std::min(0.5f, std::max(-0.5f, 0.5f * (a - d) / den)) : 0.0f;
+                if (m > 1 && pk < 0.10f * r0) break;
+                lagF = (at + off) / m; conf = m == 1 ? pk / r0 : 0.5f * (conf + pk / r0);
+            }
+            val = 60.0f * hopRate / lagF; if (val > 150.0f) val *= 0.5f;      // a calm song counted twice as fast reads as itself
+            float low = 1e30f; for (int l = bestLag / 5; l <= bestLag * 4 / 5; l++) low = std::min(low, ac(l)); if ((ac(bestLag) - low) < 0.22f * r0 || low > 0.5f * ac(bestLag)) conf = 0;      // a swell or a hum repeats too, but there is nothing between its beats to tell them apart
+        }
+        if (conf > 0.16f) {
+            shownMiss_ = 0;
+            if (shown_ <= 0) { shownTurn_ = std::fabs(val - shownNew_) < 0.03f * val ? shownTurn_ + 1 : 1; shownNew_ = val; if (shownTurn_ >= 2) { shown_ = val; shownTurn_ = 0; } }
+            else if (std::fabs(val - shown_) < 0.03f * shown_) { shown_ += (val - shown_) * 0.35f; shownTurn_ = 0; }
+            else { shownTurn_ = std::fabs(val - shownNew_) < 0.03f * val ? shownTurn_ + 1 : 1; shownNew_ = val; if (shownTurn_ >= 3) { shown_ = val; shownTurn_ = 0; } }      // another tempo: believed the third time
+        } else if (++shownMiss_ >= 4) shown_ = 0;
+        out.bpmShown.store(shown_);
+    }
 }
 
 void StreamAnalyzer::updateKey() {

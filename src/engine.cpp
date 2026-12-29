@@ -690,12 +690,14 @@ void Engine::process(const float* inL, const float* inR, float** out, int n) {
         }
 
         // ── mix per zone ──
+        feedMix_ += ((zoneFeed && mode == 4 ? 1.0f : 0.0f) - feedMix_) * 0.0005f;
         for (int z = 0; z < NZONES; z++) {
             int d = maxDelay > 0 ? (z * maxDelay) / 4 : 0;
             float sweep = d > 0 ? sweepDelay_.tap(d) : sweepBase;
             float s, sR = 0;
             if (mode >= 2) {
                 s = mix[z]; sR = mixR[z];
+                if (feedMix_ > 1e-4f) s += feedMix_ * ((zoneFeed ? zoneFeed[z][i] : 0.0f) - s);
             } else if (splitMode) {
                 // the layer itself, plus a little of the shared pulse so the
                 // whole body still agrees on the downbeat
@@ -720,7 +722,8 @@ void Engine::process(const float* inL, const float* inR, float** out, int n) {
             g = std::min(g, 6.0f);
             float warmG = warmup_ <= warmHold ? 0.0f
                           : std::min(1.0f, (float)(warmup_ - warmHold) / warmRamp);
-            const float chainG = g * breathG_ * charGain * swell * warmG * (1.0f - voidDepth * voidEnv_);
+            // a zone fed by its own instrument already rises and falls with it: the loudness of the whole mix has no say
+            const float chainG = g * (breathG_ + feedMix_ * (0.75f - breathG_)) * charGain * swell * warmG * (1.0f - voidDepth * voidEnv_);
             float o = s * chainG;
             float oR = sR * chainG;
             // the void ducks only the music chain — pads still strike into it
@@ -839,7 +842,7 @@ void Engine::process(const float* inL, const float* inR, float** out, int n) {
         if ((i & 1023) == 0) {
             if (mode >= 2) {
                 float sh = subhHzSm_.v;
-                for (int z = 0; z < NZONES; z++) zoneHz[z].store(z == FEET ? feetFreq : sh);
+                for (int z = 0; z < NZONES; z++) { const float fh = zoneFeed && zoneFeedHz && mode == 4 ? zoneFeedHz[z].load(std::memory_order_relaxed) : 0; zoneHz[z].store(fh > 0 ? fh : z == FEET ? feetFreq : sh); }
             } else {
                 if (!splitMode) {
                     zoneHz[HEAD].store(highFreq <= zoneHzMax(HEAD) ? highFreq : freq);

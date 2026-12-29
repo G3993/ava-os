@@ -266,6 +266,8 @@ public:
 
     // stereo in (planar) → 5 vibration channels (planar out[5]), n frames.
     // Stereo passthrough is done by the output stage; this fills vibration only.
+    // Spatial only: a source for every zone from outside (one instrument a channel). Set before process(); null = the engine's own
+    const float* const* zoneFeed = nullptr; const std::atomic<float>* zoneFeedHz = nullptr; float feedMix_ = 0;
     void process(const float* inL, const float* inR, float** out, int n);
     // the music the speakers should get: the input held back by the same
     // look-ahead the synth runs on, so it lines up with the vibration. Call

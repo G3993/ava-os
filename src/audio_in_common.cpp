@@ -43,9 +43,14 @@ void InputUnit::processBlock(const float* in, int ch, int nFrames) {
                     for (int k = 0; k < ch && k < 16; k++) if (chSq_[k] > bestSq) { bestSq = chSq_[k]; best = k; }
                     const double mine = std::max(chSq_[std::min(cl, 15)], chSq_[std::min(cr, 15)]) / gzN_;
                     // another input is far louder (20 dB) than the chosen one, two seconds running: the cable is there
-                    const bool louder = best >= 0 && best != cl && bestSq / gzN_ > 2.5e-7 && bestSq / gzN_ > 100.0 * mine;
+                    // (never away from a left and right chosen on purpose: that would fold a stereo cable to one side)
+                    const bool louder = cl == cr && best >= 0 && best != cl && bestSq / gzN_ > 2.5e-7 && bestSq / gzN_ > 100.0 * mine;
                     followSec_ = louder ? followSec_ + 1 : 0;
-                    if (followSec_ >= 2) { chanL.store(best); chanR.store(best); followSec_ = 0; }
+                    if (followSec_ >= 2) {
+                        // two cables side by side (1+2, 3+4, ...) with sound in both are one stereo pair
+                        const int a = best & ~1, b2 = a + 1; const bool pair = b2 < ch && b2 < 16 && std::min(chSq_[a], chSq_[b2]) > 0.01 * bestSq;
+                        chanL.store(pair ? a : best); chanR.store(pair ? b2 : best); followSec_ = 0;
+                    }
                 }
                 for (int k = 0; k < 16; k++) { chRmsDbg[k].store((float)std::sqrt(chSq_[k] / gzN_)); chSq_[k] = 0; }
                 totalDbg.store((float)std::sqrt(gzSq_ / gzN_)); gzSq_ = 0; gzN_ = 0;

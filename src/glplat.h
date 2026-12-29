@@ -29,6 +29,12 @@ typedef ptrdiff_t GLsizeiptr;
 #define GL_TRUE 1
 #define GL_COLOR_BUFFER_BIT 0x00004000
 #define GL_BLEND 0x0BE2
+#define GL_ZERO 0
+#define GL_ONE 1
+#define GL_SRC_COLOR 0x0300
+#define GL_ONE_MINUS_SRC_COLOR 0x0301
+#define GL_FUNC_ADD 0x8006
+#define GL_SCISSOR_TEST 0x0C11
 #define GL_TRIANGLE_STRIP 0x0005
 #define GL_TEXTURE_2D 0x0DE1
 #define GL_TEXTURE_MAG_FILTER 0x2800
@@ -66,6 +72,8 @@ typedef ptrdiff_t GLsizeiptr;
     X(void, glBindFramebuffer, (GLenum, GLuint))                               \
     X(void, glBindTexture, (GLenum, GLuint))                                   \
     X(void, glBindVertexArray, (GLuint))                                       \
+    X(void, glBlendEquation, (GLenum))                                         \
+    X(void, glBlendFunc, (GLenum, GLenum))                                     \
     X(void, glBlitFramebuffer,                                                 \
       (GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield,     \
        GLenum))                                                                \
@@ -109,6 +117,7 @@ typedef ptrdiff_t GLsizeiptr;
     X(void, glUniform2fv, (GLint, GLsizei, const GLfloat*))                    \
     X(void, glUniform3f, (GLint, GLfloat, GLfloat, GLfloat))                   \
     X(void, glUniform4f, (GLint, GLfloat, GLfloat, GLfloat, GLfloat))          \
+    X(void, glUniformMatrix3fv, (GLint, GLsizei, GLboolean, const GLfloat*))   \
     X(void, glUniform4fv, (GLint, GLsizei, const GLfloat*))                    \
     X(void, glUseProgram, (GLuint))                                            \
     X(void, glViewport, (GLint, GLint, GLsizei, GLsizei))

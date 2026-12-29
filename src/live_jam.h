@@ -16,6 +16,8 @@
 #include <cmath>
 #include <cstring>
 #include <vector>
+#include "jam_support.h"
+#include "phrase_loop.h"
 
 class LiveJam {
 public:
@@ -25,6 +27,9 @@ public:
     static constexpr int kLoops = 4;
 
     LiveJam() : mic_((size_t)kMicN * 2, 0.0f), cap_((size_t)kCapN * 2, 0.0f) {}
+
+    // the model as an accompanist: it hears the mic here and shapes what the machine plays into the room
+    JamSupport sup;
 
     // ── the mic ──
     std::atomic<bool> micFeel{true};          // the mic is felt on the bed while the model plays (it goes into the engine with the music)
@@ -38,6 +43,7 @@ public:
             const float a = std::max(std::fabs(L[i]), std::fabs(R[i])); if (a > pk) pk = a;
         }
         micW_.store(w + n, std::memory_order_release);
+        sup.hearMic(L, R, n);
         micPeak.store(std::max(pk, micPeak.load(std::memory_order_relaxed) * 0.9f), std::memory_order_relaxed);
     }
     long long micFrames() const { return micW_.load(std::memory_order_acquire); }
@@ -84,7 +90,7 @@ public:
         int pos = 0; float gNow = 0;          // audio thread
     };
     Loop loops[kLoops];
-    struct Grab { int slot = -1; float bpm = 0, conf = 0, seconds = 0; bool beat = false; const char* why = ""; };
+    struct Grab { int slot = -1; float bpm = 0, conf = 0, seconds = 0; bool beat = false; const char* why = ""; int frames = 0; long long endAt = 0; };
     // Take the last `bars` bars the model played and loop them. bpm 0 = find the tempo by
     // listening; when no steady beat is found a bar is counted as two seconds.
     Grab grab(int bars, float bpm = 0.0f) {
@@ -92,8 +98,31 @@ public:
         int slot = -1;
         for (int i = 0; i < kLoops; i++) if (loops[i].state.load() == 0) { slot = i; break; }
         if (slot < 0) { g.why = "all four loops are in use: remove one first"; return g; }
+        Loop& lp = loops[slot];
+        g = cut(bars, bpm, 0, [&](int L) { lp.buf.resize((size_t)L * 2); return lp.buf.data(); });
+        if (!g.frames) return g;
+        lp.len = g.frames; lp.pos = 0; lp.gNow = 0;
+        lp.bpm = g.bpm; lp.bars = bars; lp.beat = g.beat;
+        lp.gain.store(1.0f);
+        lp.state.store(1, std::memory_order_release);
+        g.slot = slot;
+        return g;
+    }
+    // ── repeat to renew ── (phrase_loop.h) the last bars held as a phrase; `since` = only sound from there on
+    PhraseLoop phrase;
+    long long capFrames() const { return capW_.load(std::memory_order_acquire); }
+    Grab holdPhrase(int bars, long long since) {
+        Grab g;
+        if (phrase.state.load() != 0) { g.why = "a phrase is already going round"; return g; }
+        g = cut(bars, 0.0f, since, [&](int L) { return L <= PhraseLoop::kMax ? phrase.store() : nullptr; });
+        if (g.frames) phrase.start(g.frames, g.beat ? std::max(1, (int)std::lround(g.seconds * g.bpm / 240.0f)) : bars, g.bpm, g.beat, g.endAt);
+        return g;
+    }
+    // the last `bars` bars that were heard, their seam crossed over, written to where `room(frames)` says. frames 0 = could not (why)
+    template <class F> Grab cut(int bars, float bpm, long long since, F room) const {
+        Grab g;
         const long long w = capW_.load(std::memory_order_acquire);
-        const long long have = std::min<long long>(w, kCapN - kSR);
+        const long long have = std::min<long long>(w - since, kCapN - kSR);
         if (have < 4 * kSR) { g.why = "not enough has played yet"; return g; }
         // the tempo, from the last 40 seconds
         const int an = (int)std::min<long long>(have, 40 * kSR);
@@ -131,8 +160,8 @@ public:
         // the seam: a clear beat gets a short one (30 ms: the hits stay sharp), a doubtful beat 250 ms, no beat a long soft one
         const int xf = g.beat ? (int)((conf >= 0.35f ? 0.03 : 0.25) * kSR) : std::min((int)(1.5 * kSR), L / 4);
         if (have < (long long)L + xf) { g.why = "not enough has played yet for a loop that long"; return g; }
-        Loop& lp = loops[slot];
-        lp.buf.resize((size_t)L * 2);
+        float* out = room(L);
+        if (!out) { g.why = "that is too long to hold"; return g; }
         const long long s0 = w - L - xf;                    // seg[0]
         auto seg = [&](long long i, int c) { return cap_[(size_t)((s0 + i) % kCapN) * 2 + c]; };
         for (int i = 0; i < L; i++)
@@ -144,13 +173,9 @@ public:
                     const float t = (float)(i - (L - xf) + 1) / (float)xf;
                     v = std::cos(t * 1.5707963f) * v + std::sin(t * 1.5707963f) * seg((long long)(i - (L - xf)), c);
                 }
-                lp.buf[(size_t)i * 2 + c] = v;
+                out[(size_t)i * 2 + c] = v;
             }
-        lp.len = L; lp.pos = 0; lp.gNow = 0;
-        lp.bpm = g.beat ? 60.0f / period : 0.0f; lp.bars = bars; lp.beat = g.beat;
-        lp.gain.store(1.0f);
-        lp.state.store(1, std::memory_order_release);
-        g.slot = slot; g.bpm = lp.bpm; g.conf = conf; g.seconds = (float)L / kSR;
+        g.frames = L; g.endAt = w; g.bpm = g.beat ? 60.0f / period : 0.0f; g.conf = conf; g.seconds = (float)L / kSR;
         return g;
     }
     void removeLoop(int i) { if (i >= 0 && i < kLoops && loops[i].state.load() == 1) loops[i].state.store(2); }
@@ -170,9 +195,15 @@ public:
     // (the model as far as it is in the room, plus the loops) and what the cue pair gets.
     void process(float* L, float* R, int n, float* cueL, float* cueR) {
         long long w = capW_.load(std::memory_order_relaxed);
-        for (int i = 0; i < n; i++) { const size_t q = (size_t)((w + i) % kCapN) * 2; cap_[q] = L[i]; cap_[q + 1] = R[i]; }
+        const bool cueOn = cue.load(std::memory_order_relaxed);
+        std::copy(L, L + n, cueL); std::copy(R, R + n, cueR);      // the headphones hear the model as it is
+        phrase.process(L, R, n);                                   // the room hears the phrase, when one is held
+        {   // what is being listened to is what a loop is cut from
+            const float *cl = cueOn ? cueL : L, *cr = cueOn ? cueR : R;
+            for (int i = 0; i < n; i++) { const size_t q = (size_t)((w + i) % kCapN) * 2; cap_[q] = cl[i]; cap_[q + 1] = cr[i]; }
+        }
         capW_.store(w + n, std::memory_order_release);
-        const bool cueOn = cue.load(std::memory_order_relaxed), drp = dropping.load(std::memory_order_relaxed);
+        const bool drp = dropping.load(std::memory_order_relaxed);
         const float tgt = cueOn ? 0.0f : 1.0f;
         const float up = 1.0f / (std::max(0.05f, drp ? dropSec.load(std::memory_order_relaxed) : 0.25f) * kSR), dn = 1.0f / (0.4f * kSR);
         const float cgT = cueOn ? std::min(2.0f, std::max(0.0f, cueLevel.load(std::memory_order_relaxed))) : 0.0f;
@@ -186,7 +217,7 @@ public:
             const float duck = drp ? (moving ? std::cos(x * 1.5707963f) : 1.0f - x) : 1.0f;
             cg += (cgT - cg) * 0.0005f;
             const float ml = L[i], mr = R[i];
-            cueL[i] = ml * cg; cueR[i] = mr * cg;
+            cueL[i] *= cg; cueR[i] *= cg;
             const float ca = std::fabs(cueL[i]); if (ca > cpk) cpk = ca;
             float sl = 0, sr = 0;
             for (int k = 0; k < kLoops; k++) {
@@ -210,6 +241,7 @@ public:
             for (int k = 0; k < kLoops; k++) if (st[k] == 1) { loops[k].gain.store(0.0f); loops[k].gNow = 0; }
             dropping.store(false);
         }
+        sup.shape(L, R, n);                    // the room only: the headphones hear the model as it is
         x_ = x; cueG_ = cg;
         roomModel.store(x, std::memory_order_relaxed);
         cuePeak.store(std::max(cpk, cuePeak.load(std::memory_order_relaxed) * 0.9f), std::memory_order_relaxed);

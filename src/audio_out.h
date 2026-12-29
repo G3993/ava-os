@@ -18,6 +18,7 @@
 #include "mic_fx.h"
 #include "stem_rec.h"
 #include "live_jam.h"
+#include "jam_net.h"
 
 struct OutDevice {
     unsigned id;
@@ -77,9 +78,17 @@ public:
     // optional second stereo ring (live input from the interface); summed
     // with the tap before the engine. Set by the app, may be null.
     StereoRing* inRing = nullptr;
+    // optional: another computer's sound over a cable, mixed like the live input
+    JamNet* net = nullptr;
+    // optional: the same person through James's own app (Audio Link), which plays into the room by itself: taken from
+    // that app alone, for the bed. linkInTap = the main capture hears that app too (so it is only needed over a piece)
+    StereoRing* linkRing = nullptr; std::atomic<bool> linkOn{false}, linkInTap{true}; std::atomic<float> linkVol{1.0f}, linkPeak{0};
     // optional stem player: while it is active its stems replace the engine's
     // vibration and the tapped music (the engine still analyses the music)
     StemPlayer* player = nullptr;
+    // optional: OmniSynth, played on the octagon. Heard at once beside whatever else plays, felt on the zone of each note
+    struct OrbitSynth* orbits = nullptr;
+    struct OmniSynth* omni = nullptr;
     // optional live bed input (a DAW over a multichannel device): while it
     // runs, its channels 1-2 are the music and 3-7 the zones it owns
     BedInput* bed = nullptr;
@@ -88,6 +97,7 @@ public:
     // zone from it. Called on the audio thread; must never block.
     bool (*genRead)(void* ctx, float* L, float* R, int n) = nullptr;
     void* genCtx = nullptr;
+    std::atomic<bool> songUnder{false};   // a song plays: the generated music joins it instead of taking its place
     std::atomic<bool> genLive{false};   // last block came from the generated source
     // optional, with a generated source (Create): loops of what it played are added to the room,
     // and it can be sent to a cue pair (headphones) instead of the room. The mic is kept there too.
@@ -99,6 +109,7 @@ public:
     // authored / generated block are written out as a stem set
     StemRecorder* rec = nullptr;
     // the generated music's body mix: how much each zone gets (eased on the audio thread)
+    struct ChannelFeel* chan = nullptr;      // one instrument a channel (channel_feel.h)
     std::atomic<float> genZone[NZONES]{{1.f}, {1.f}, {1.f}, {1.f}, {1.f}};
     float genZoneNow_[NZONES] = {1, 1, 1, 1, 1};
     // when authored zones (stems / DAW) and engine zones share the bed, the

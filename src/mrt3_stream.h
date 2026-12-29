@@ -8,22 +8,41 @@
 #include <string>
 #include <thread>
 
-class Mrt3Stream {
+// What Create needs of an MRT3 engine. Two of them: the Python worker below,
+// and the native one (a2a_stream.h) built on Google's own audio-to-audio processor.
+class Mrt3Backend {
 public:
-    ~Mrt3Stream() { close(); }
-    bool open(const std::string& python, const std::string& script, std::string& error);
-    void close();
-    void start();
-    void stop();
-    void reset();
-    void setStyle(const std::string& json);
+    virtual ~Mrt3Backend() {}
+    // Blocking (the model loads). a, b: python + script, or library + Magenta home.
+    virtual bool open(const std::string& a, const std::string& b, std::string& error) = 0;
+    virtual void close() = 0;
+    virtual void start() = 0;
+    virtual void stop() = 0;
+    virtual void reset() = 0;
+    virtual void setStyle(const std::string& json) = 0;
+    // 0 role (-2 as Create's drums switch says, -1 the model decides, 0..6) ·
+    // 1 how much it takes its style from what it hears, 0..1 · 2 offset in ms
+    virtual void setParam(int, float) {}
+    virtual bool native() const { return false; }
 
     // Audio thread only. Replaces n dry 48 kHz frames with generated audio.
     // Returns false and writes silence during prefill or a gap.
-    bool read(float* L, float* R, int n);
+    virtual bool read(float* L, float* R, int n) = 0;
     std::atomic<float> frameMs{0}, ahead{0};
     std::atomic<int> dropped{0};
     std::atomic<bool> failed{false};
+};
+
+class Mrt3Stream : public Mrt3Backend {
+public:
+    ~Mrt3Stream() override { close(); }
+    bool open(const std::string& python, const std::string& script, std::string& error) override;
+    void close() override;
+    void start() override;
+    void stop() override;
+    void reset() override;
+    void setStyle(const std::string& json) override;
+    bool read(float* L, float* R, int n) override;
 
 private:
     static constexpr int frames = 1920, capacity = 16;
