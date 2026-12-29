@@ -117,6 +117,15 @@ LIVE gains three controls: PLAYS (auto, or any of drums, bass, other), STYLE (th
 instruments, or what the mic hears) and OFFSET (how early its sound is let out, in ms).
 Cue's typed commands then use the system Python. The rest of this section is the worker.
 
+**Cue** (the field at the foot of the COMPOSITION card) works in MRT2 and MRT3 alike: it is
+one bundled script, `cue_director.py`, run by `AVA_MRT3_PYTHON` or else `/usr/bin/python3`,
+with nothing but the standard library. A Cue checkout (`AVA_CUE_HOME`) is optional. Enter or
+the round arrow sends; the lines under the field say what it is doing and what the last cues did.
+
+**Changing the model in the app.** The MRT2 / MRT3 tag on the soundwave (under PLAY) opens a
+menu; picking the other model writes `model.txt` in the app's support folder and restarts
+AVA OS. `AVA_MRT3` / `AVA_MRT3_PYTHON` on the launch line still win over that file.
+
 The usual launch still uses MRT2. To try the local audio-to-audio backend, build as above.
 Use a Python environment with MLX and `MagentaRTA2AMlxfn` (tested with Python 3.12 and
 `magenta-rt[mlx]==3.0.0`). In that environment, from the repository root:
@@ -192,3 +201,41 @@ separately. The app test requires the prepared styles. It submits all eight acti
 `--mrt3test --long` for a full minute. The test starts with FOLLOW off and enables the
 synthetic input after 2.5 seconds. Neither test
 evaluates the musical result by ear or the response of a physical bed.
+
+## Create: supporting players, parts, and the score (2026-12-22)
+
+- **LIVE > SUPPORT** (`src/jam_support.h`): hears the mic, takes out the part of it that is the model coming back
+  through the room, and steps back while a person plays. Leads / supports, SIT OUT, and `...` for the amounts.
+  Test: `c++ -std=c++17 -O2 -Isrc tests/jam_support_test.cpp -o t && ./t <passage.prefill.f32> <mic bleed 0..1> <player dB>`.
+- **RANGE** in an instrument's panel: role, notes, a held note of its own, how much it plays, and its box on the grid
+  (option-drag draws it). Needs `range.f32` and `role.f32`: run `tools/make_sound_axes.py`.
+- **The score** under the bed: a lane per instrument (drag an end to say when it enters or leaves), what is NEXT,
+  COMING (the next two minutes), RING (the piece as a circle round the bed), LOOP (the end bends to the start).
+- **Visual**: previews are made in a hidden host of their own, never in the visual that is on.
+
+## Artifact pages (2026-12-27)
+
+Create, Tune and OmniSynth share one kit, `src/artifact_ui.inc`: solid white is the one main action, grey with an outline is what is
+chosen, one slider, one card title, one blue for a body zone, and the body always head to feet. Use it for any new page here.
+On Create, pick a journey (or use the arrow keys) and its length; Begin (or Return) starts it playing.
+
+Tune is `src/resonance.inc`: drag a numbered dot to tune its ring (shift: finer), right-click a dot or a ring to hold it.
+
+## Orbits (2026-12-27)
+
+Artifact > ORBITS: planets go round the five rings and sound, and are felt on their ring, when they pass a gate or each other.
+Sound engine `src/orbit_synth.h`, page `src/orbit_ui.inc`, tests `tests/orbit_synth_test.cpp` and `tests/orbit_mix_test.cpp`.
+Own code; the idea comes from Orbitonic by voboku (no license given: never copy its code, name or art). Recordings go to
+Music > AVA OS, the scene to `orbits.txt`. Your own sound files load on the Mac only; Windows uses sounds made in code.
+
+## OmniSynth (2026-12-26)
+
+Artifact > OMNISYNTH turns the octagon into an instrument: a ring is a part of the body and an octave (feet in the middle,
+head at the rim), a side is a note of the scale. Every note is heard, and felt on its own ring as the same sound moved
+down into the band that ring can move. `src/omni_synth.h` (sound), `src/omni_ui.inc` (page).
+
+- Press and slide, or keys `1-8`, `Q-I`, `A-K`, `Z-,` for head, heart, belly, butt. A MIDI keyboard plays its real notes.
+- **Lights**: one travels round each ring at its own pace, along a path taken from the original OmniSynth songs. Space, or the middle.
+- Nine sounds, one for the whole body or a different one on each ring. Settings are kept in `omni.txt`.
+- Ported from [omnisynth-dsp](https://github.com/omniaura/omnisynth-dsp) (Apache 2.0): see `third_party/omnisynth-dsp`.
+- Tests: `tests/omni_synth_test.cpp`, `tests/omni_mix_test.cpp`. Screenshots: `AVA_MODE=3 AVA_OMNI_DEMO=1 AVA_SHOT=x.ppm`.

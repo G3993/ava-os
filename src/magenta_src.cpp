@@ -14,6 +14,45 @@ void MagentaSrc::spaceMatrix(float m[9]) const {
     m[3] = sp * sy;  m[4] = cp;  m[5] = -sp * cy;
     m[6] = -cp * sy; m[7] = sp;  m[8] = cp * cy;
 }
+const MagentaSrc::Style MagentaSrc::kStyles[MagentaSrc::kStyleN] = {
+    {"Dark", {-1, 0, 0}}, {"Bright", {1, 0, 0}}, {"Still", {0, -1, 0}}, {"Moving", {0, 1, 0}}, {"Close", {0, 0, -1}}, {"Far", {0, 0, 1}},
+    {"Warm", {-0.6f, 0, -0.3f}}, {"Icy", {0.8f, 0, 0.4f}}, {"Soft", {-0.5f, -0.5f, 0}}, {"Rough", {0.7f, 0.5f, -0.3f}}, {"Deep", {-0.9f, 0, 0.2f}}, {"Airy", {0.6f, -0.2f, 0.6f}},
+    {"Calm", {-0.2f, -0.8f, 0.2f}}, {"Wild", {0.4f, 0.9f, 0}}, {"Dreamy", {-0.2f, -0.4f, 0.8f}}, {"Raw", {0.3f, 0.1f, -0.9f}}, {"Sparse", {0, -0.6f, 0.4f}}, {"Full", {0.2f, 0.5f, -0.4f}},
+    {"Sad", {-0.6f, -0.4f, 0.2f}}, {"Joyful", {0.6f, 0.5f, 0}}, {"Acoustic", {-0.2f, 0, -0.7f}}, {"Electric", {0.6f, 0.3f, 0.4f}}};
+void MagentaSrc::felt(int i, const float v[3], float out[3]) const {
+    float o[3] = {0, 0, 0}; for (int a = 0; a < 3; a++) { const Style& s = kStyles[slots[i].sty[a][v[a] > 0 ? 1 : 0]]; const float m = std::fabs(v[a]); for (int b = 0; b < 3; b++) o[b] += m * s.at[b]; }
+    for (int b = 0; b < 3; b++) out[b] = std::min(1.0f, std::max(-1.0f, o[b]));
+}
+void MagentaSrc::handTick(float dt) {
+    float sum = 0, e[3] = {0, 0, 0};
+    for (int i = 0; i < kSlots; i++) {
+        const Slot& s = slots[i]; const bool here = !s.leaving && s.target > 0.01f && (s.text[0] || !s.preset.empty()) && !(s.preset.empty() && NatureSrc::find(s.text) >= 0);      // a recorded sound bends itself
+        float r3[3], fp[3]; roamed(i, r3); felt(i, r3, fp); for (int a = 0; a < 3; a++) { float& w = handWas_[i][a]; if (!handInit_ || !here) w = fp[a]; w += (fp[a] - w) * std::min(1.0f, dt / 5.0f); if (here) e[a] += s.target * (0.35f * fp[a] + 0.65f * (fp[a] - w)); }
+        if (here) sum += s.target;
+    }
+    handInit_ = true;
+    for (int a = 0; a < 3; a++) hand_[a].store(sum > 0 ? std::min(1.0f, std::max(-1.0f, 2.4f * e[a] / sum)) : 0.0f);
+}
+void MagentaSrc::handFx(float* L, float* R, int n) {      // dark to bright, still to moving, close to far
+    static const int len[4] = {1789, 2399, 3083, 3779}; if (hl_[0].empty()) for (int k = 0; k < 4; k++) hl_[k].assign(len[k], 0.0f);
+    float t[3]; bool idle = true; for (int a = 0; a < 3; a++) { t[a] = hand_[a].load(std::memory_order_relaxed); idle &= std::fabs(t[a]) < 0.004f && std::fabs(hz_[a]) < 0.004f; }
+    if (idle) return;
+    const float kLo = 0.0155f, kMid = 0.0876f;      // 120 Hz, 700 Hz
+    float aLp = 1;
+    for (int i = 0; i < n; i++) {
+        for (int a = 0; a < 3; a++) hz_[a] += (t[a] - hz_[a]) * 0.0007f;      // 30 ms: at once, without a click
+        const float dark = std::max(0.0f, -hz_[0]), br = std::max(0.0f, hz_[0]), mv = std::max(0.0f, hz_[1]), st = std::max(0.0f, -hz_[1]), far = std::max(0.0f, hz_[2]), near = std::max(0.0f, -hz_[2]);
+        if ((i & 15) == 0) aLp = 1.0f - std::exp(-6.2831853f * 16000.0f * std::pow(2.0f, -6.4f * std::min(1.0f, dark + 0.35f * far)) / 48000.0f);
+        float v[2] = {L[i], R[i]};
+        for (int c = 0; c < 2; c++) { float* s = hs_ + c * 6; s[0] += (v[c] - s[0]) * aLp; s[1] += (s[0] - s[1]) * aLp; const float w = std::min(1.0f, (dark + far) * 8); float y = v[c] + (s[1] - v[c]) * w; s[2] += (y - s[2]) * kMid; s[3] += (y - s[3]) * kLo; if (br > 0.002f) { const float b = y - s[3], x = std::tanh(b * 9.0f) * 0.16f; s[4] += (x - s[4]) * 0.14f; y += (y - s[2]) * 2.4f * br + (x - s[4]) * 2.2f * br + s[3] * 0.45f * br; } v[c] = y; }      // bright: what is there is lifted, and a dull sound is given overtones it did not have
+        hph_ += 6.283185307 * (1.1 + 4.4 * mv) / 48000.0; if (hph_ > 6.283185307) hph_ -= 6.283185307;
+        if (mv > 0.002f) { v[0] *= 1 - 0.75f * mv * (0.5f + 0.5f * (float)std::sin(hph_)); v[1] *= 1 - 0.75f * mv * (0.5f + 0.5f * (float)std::sin(hph_ + 1.9)); }
+        float d[4], sm = 0; for (int k = 0; k < 4; k++) { d[k] = hl_[k][hp_[k]]; sm += d[k]; }
+        for (int k = 0; k < 4; k++) { hd_[k] += ((d[k] - 0.5f * sm) * 0.88f - hd_[k]) * 0.35f; hl_[k][hp_[k]] = (k & 1 ? v[1] : v[0]) * 0.5f + hd_[k] + 1e-20f; if (++hp_[k] >= len[k]) hp_[k] = 0; }
+        const float wet = std::min(1.0f, 0.85f * st + 0.75f * far), dry = (1 - 0.62f * st) * (1 - 0.68f * far) * (1 + 0.35f * near);
+        L[i] = v[0] * dry + (d[0] + d[2]) * wet; R[i] = v[1] * dry + (d[1] + d[3]) * wet;
+    }
+}
 void MagentaSrc::spin(int axis, float ang, const float* p, float* q) {
     static const float ax[3][3] = {{0, 1, 0}, {1, 0, 0}, {0.57735f, 0.57735f, 0.57735f}};
     const float* k = ax[axis < 0 || axis > 2 ? 0 : axis];
@@ -21,9 +60,20 @@ void MagentaSrc::spin(int axis, float ang, const float* p, float* q) {
     const float cr[3] = {k[1] * p[2] - k[2] * p[1], k[2] * p[0] - k[0] * p[2], k[0] * p[1] - k[1] * p[0]};
     for (int i = 0; i < 3; i++) q[i] = p[i] * c + cr[i] * s + k[i] * d * (1 - c);
 }
+// Where an instrument is right now: it travels by itself inside the range drawn round it on the grid,
+// each axis at its own unhurried pace, so the path never repeats exactly.
+void MagentaSrc::roamed(int i, float out[3]) const {
+    const Slot& s = slots[i];
+    static const float kPace[3] = {1.0f, 0.731f, 0.577f};
+    for (int a = 0; a < 3; a++) {
+        float v = s.pos[a];
+        if (s.span[a] > 0.004f) v += s.span[a] * std::sin(6.2831853f * roamT_ * kPace[a] / std::max(3.0f, s.roam) + 1.7f * a + 2.3f * i);
+        out[a] = std::min(1.0f, std::max(-1.0f, v));
+    }
+}
 void MagentaSrc::placed(int i, float out[3]) const {
     float m[9]; spaceMatrix(m);
-    float p[3]; spin(slots[i].rotAxis, slots[i].rot, slots[i].pos, p);
+    float at[3], p[3]; roamed(i, at); spin(slots[i].rotAxis, slots[i].rot, at, p);
     for (int r = 0; r < 3; r++) out[r] = m[r * 3] * p[0] + m[r * 3 + 1] * p[1] + m[r * 3 + 2] * p[2] + lean[r];
     const float len = std::sqrt(out[0] * out[0] + out[1] * out[1] + out[2] * out[2]);
     if (len > 1.3f) for (int r = 0; r < 3; r++) out[r] *= 1.3f / len;
@@ -95,9 +145,17 @@ MagentaSrc::~MagentaSrc() { power(false); }
 void MagentaSrc::loadAxes() {
     std::vector<float> a;
     axesOk_ = readFloats(dir_ + "/axes.f32", a) && (int)a.size() == 3 * kEmb;
+    if (!readFloats(dir_ + "/styles.f32", styles_) || (int)styles_.size() != kStyleN * kEmb) styles_.clear();
     if (axesOk_) for (int k = 0; k < 3; k++) axis_[k].assign(a.begin() + k * kEmb, a.begin() + (k + 1) * kEmb);
     articOk_ = readFloats(dir_ + "/artic.f32", a) && (int)a.size() == kArtic * kEmb;
     if (articOk_) for (int k = 0; k < kArtic; k++) artic_[k].assign(a.begin() + k * kEmb, a.begin() + (k + 1) * kEmb);
+    // range.f32: low register to high · a note now and then to busy. role.f32: the seven roles.
+    std::vector<float> r;
+    rangeOk_ = readFloats(dir_ + "/range.f32", a) && (int)a.size() == 2 * kEmb && readFloats(dir_ + "/role.f32", r) && (int)r.size() == kRoles * kEmb;
+    if (rangeOk_) {
+        for (int k = 0; k < 2; k++) range_[k].assign(a.begin() + k * kEmb, a.begin() + (k + 1) * kEmb);
+        for (int k = 0; k < kRoles; k++) role_[k].assign(r.begin() + k * kEmb, r.begin() + (k + 1) * kEmb);
+    }
 }
 // the style of one sound: a recording's, or a description's ready-made one
 bool MagentaSrc::styleOf(const char* text, const std::string& preset, std::vector<float>& out) {
@@ -138,18 +196,34 @@ void MagentaSrc::setInfluence(const std::string& id) {
 }
 // Hold the model to a key. It has no switch that forbids notes: what it has is notes it is told are being
 // played, which it harmonises with. So the key's own notes are held underneath, quietly, for as long as the key is set.
+// a piece is on its way and nobody holds it still: the phrases change
+bool MagentaSrc::varyOn() const { static const bool off = getenv("AVA_NO_VARY") != nullptr; return !off && playing_.load() && (looping || songKey >= 0) && held_.load() == 0; }
+static float varyR(int n, int i) { unsigned h = (unsigned)n * 374761393u + (unsigned)i * 668265263u + 1274126177u; h = (h ^ (h >> 13)) * 1274126177u; return ((h ^ (h >> 16)) & 0xFFFF) / 65535.0f; }
 void MagentaSrc::pushKey() {
-    if (state_.load() != Ready || !h_) { keySent_ = -2; return; }
-    if (key == keySent_ && mode == modeSent_ && keyVoicing == voiceSent_) return;
-    for (int n = 0; n < 128; n++) if (keyNote_[n]) { keyNote_[n] = false; if (!noteOn_[n]) api.note(h_, n, 0); }
-    keySent_ = key; modeSent_ = mode; voiceSent_ = keyVoicing;
-    if (key < 0) return;
-    const int mask = modeMask(mode), t = 48 + (key % 12);
-    auto hold = [&](int n) { if (n >= 0 && n < 128 && !keyNote_[n]) { keyNote_[n] = true; api.note(h_, n, 1); } };
-    const int third = (mask >> 4) & 1 ? 4 : 3, fifth = (mask >> 7) & 1 ? 7 : 6;
-    if (keyVoicing == 0) { hold(t - 12); hold(t); hold(t + fifth); }
-    else if (keyVoicing == 1) { hold(t - 12); hold(t); hold(t + third); hold(t + fifth); hold(t + 12); }
-    else { hold(t - 12); for (int i = 0; i < 12; i++) if ((mask >> i) & 1) hold(t + 12 + i); }
+    if (state_.load() != Ready || !h_) { std::memset(keyNote_, 0, sizeof keyNote_); return; }
+    bool want[128] = {false};
+    auto hold = [&](int n) { if (n >= 0 && n < 128) want[n] = true; };
+    const int key = songKey >= 0 ? songKey : this->key, mode = songKey >= 0 ? songMode : this->mode;
+    if (key >= 0) {
+        const int mask = modeMask(mode); int t = 48 + (key % 12), third = (mask >> 4) & 1 ? 4 : 3, fifth = (mask >> 7) & 1 ? 7 : 6;
+        // the ground moves: a chord held for the whole piece is what the model circles round. Every phrase stands on another
+        // step of the same scale, and comes home every fourth. Over a song the song has the chords, so it stays home there.
+        if (varyOn() && songKey < 0 && keyVoicing < 2) {
+            static const int walk[4][4] = {{0, 5, 3, 4}, {0, 3, 5, 4}, {0, 2, 3, 5}, {0, 4, 5, 3}}; const int n = (int)(vary_ / 11.0), deg = walk[(n / 4) % 4][n % 4];
+            int sc[14], c = 0; for (int i = 0; i < 24 && c < 14; i++) if ((mask >> (i % 12)) & 1) sc[c++] = i;
+            if (c >= 11) { const int r0 = sc[deg]; third = sc[deg + 2] - r0; fifth = sc[deg + 4] - r0; t += r0 > 6 ? r0 - 12 : r0; }
+        }
+        if (keyVoicing == 0) { hold(t - 12); hold(t); hold(t + fifth); }
+        else if (keyVoicing == 1) { hold(t - 12); hold(t); hold(t + third); hold(t + fifth); hold(t + 12); }
+        else { hold(t - 12); for (int i = 0; i < 12; i++) if ((mask >> i) & 1) hold(t + 12 + i); }
+    }
+    // an instrument's own note is held with them while that instrument sounds
+    for (int i = 0; i < kSlots; i++) if (slots[i].home >= 0 && slots[i].w * playG_[i] > 0.04f && (slots[i].text[0] || !slots[i].preset.empty())) hold(slots[i].home);
+    for (int n = 0; n < 128; n++) {
+        if (want[n] == keyNote_[n]) continue;
+        keyNote_[n] = want[n];
+        if (!noteOn_[n]) api.note(h_, n, want[n] ? 1 : 0);      // a note a hand is holding stays down either way
+    }
 }
 void MagentaSrc::rebase(int i) { if (i >= 0 && i < kSlots) loadBase(i); }
 void MagentaSrc::remove(int i) {
@@ -170,7 +244,7 @@ void MagentaSrc::remove(int i) {
 // old one to the new one over blendSec, so the music crosses over.
 void MagentaSrc::pushSpace(bool force, float dt) {
     const float kLean = std::min(1.5f, std::max(0.1f, reach));      // how far the edge of the space pulls (measured: the instrument is still itself there)
-    bool any = false;
+    bool any = false; if (varyOn()) vary_ += dt;
     float e[kEmb];
     const float kSlow = 1.0f - std::exp(-3.0f * dt / std::max(0.2f, blendSec));     // a new sound: 95% of the way in blendSec
     const float kFast = 1.0f - std::exp(-3.0f * dt / std::min(6.0f, std::max(0.05f, followSec)));                          // the same sound moved in its space: follows the hand
@@ -180,12 +254,28 @@ void MagentaSrc::pushSpace(bool force, float dt) {
         const float k = crossT_[i] > 0 ? kSlow : kFast;
         float p[3] = {0, 0, 0};
         if (axesOk_) placed(i, p);
-        const int art = articOk_ && slots[i].artic >= 0 && slots[i].artic < kArtic ? slots[i].artic : -1;
+        int art = articOk_ && slots[i].artic >= 0 && slots[i].artic < kArtic ? slots[i].artic : -1;
+        // the same words for a minute and the model finds one phrase and goes round in it. So each player gets a new idea every
+        // 13 to 25 seconds, never all at once: busier or sparser, higher or lower, now and then played another way
+        float vD = 0, vR = 0; if (varyOn()) { const int n = (int)((vary_ + 7.0 * i) / (13.0 + 3.0 * i)); const float amt = i == 0 ? 0.6f : 1.0f; vD = amt * (varyR(n, i) * 1.5f - 0.75f); vR = amt * (varyR(n, i + 20) * 1.3f - 0.65f); if (art < 0 && articOk_ && i > 0 && varyR(n, i + 40) > 0.6f) art = (int)(varyR(n, i + 60) * (kArtic - 0.01f)); }
         const float* b = base_[i].data();
-        if (axesOk_) { const float* X = axis_[0].data(), *Y = axis_[1].data(), *Z = axis_[2].data();
+        if (axesOk_) { const float* D3[3]; for (int a = 0; a < 3; a++) {      // its own words for this axis, if it has them
+                const int s0 = slots[i].sty[a][0], s1 = slots[i].sty[a][1], code = 1 + s0 * 64 + s1; D3[a] = axis_[a].data(); if ((s0 == 2 * a && s1 == 2 * a + 1) || styles_.empty() || s0 == s1) continue;
+                std::vector<float>& d = styAxis_[i][a]; if (styHad_[i][a] != code || (int)d.size() != kEmb) { styHad_[i][a] = code; d.resize(kEmb); double n0 = 0, n1 = 0; for (int j = 0; j < kEmb; j++) { d[j] = styles_[s1 * kEmb + j] - styles_[s0 * kEmb + j]; n0 += (double)d[j] * d[j]; n1 += (double)axis_[a][j] * axis_[a][j]; } const float g = (float)std::sqrt(n1 / std::max(1e-9, n0)); for (float& q : d) q *= g; }
+                D3[a] = d.data(); }
+            const float* X = D3[0], *Y = D3[1], *Z = D3[2];
             for (int j = 0; j < kEmb; j++) e[j] = b[j] + kLean * (p[0] * X[j] + p[1] * Y[j] + p[2] * Z[j]); }
         else std::memcpy(e, b, sizeof e);
         if (art >= 0) { const float* A = artic_[art].data(); for (int j = 0; j < kEmb; j++) e[j] += 0.55f * A[j]; }   // how it is played
+        if (rangeOk_) {      // its part: the register it keeps to, how much it plays, and its role
+            const Slot& sl = slots[i];
+            const bool lim = sl.lo > 24 || sl.hi < 96;
+            const float reg = std::min(1.0f, std::max(-1.0f, (lim ? (0.5f * (sl.lo + sl.hi) - 60.0f) / 24.0f : 0.0f) + (lim ? 0.4f : 1.0f) * vR));
+            const float dn = std::min(1.0f, std::max(-1.0f, sl.dens + spaceAll + bandDens[i] + vD));
+            const float* G = range_[0].data(), *D = range_[1].data();
+            if (reg != 0.0f || dn != 0.0f) for (int j = 0; j < kEmb; j++) e[j] += 0.7f * reg * G[j] + 0.6f * dn * D[j];
+            if (sl.role >= 0 && sl.role < kRoles) { const float* Rv = role_[sl.role].data(); for (int j = 0; j < kEmb; j++) e[j] += 0.55f * Rv[j]; }
+        }
         if (inflOk_ && infl > 0.005f) {      // lean towards the song Spotify played (keeping the instrument's own strength)
             double n2 = 0; for (int j = 0; j < kEmb; j++) n2 += (double)e[j] * e[j];
             const float kk = std::min(1.0f, infl) * 0.85f, len = (float)std::sqrt(n2);
@@ -240,6 +330,7 @@ std::string MagentaSrc::workerPath(const char* name) const {
 }
 
 bool MagentaSrc::installed(std::string* why) {
+    if (nature.on.load()) return true;
     if (mrt3()) {
         // magenta-rt 3.x treats MAGENTA_HOME as the parent of magenta-rt-v3.
         const char* home = getenv("MAGENTA_HOME");
@@ -340,6 +431,7 @@ std::string MagentaSrc::status() {
 }
 
 void MagentaSrc::power(bool on) {
+    if (on && nature.on.load()) return;      // recordings: there is no model to load
     if (on) {
         if (state_.load() == Loading || state_.load() == Ready) return;
         if (worker_.joinable()) worker_.join();
@@ -356,7 +448,7 @@ void MagentaSrc::power(bool on) {
             state_.store(Loading);
             worker_ = std::thread([this, a, b] {
                 bool ok = stream_->open(a, b, msg_);
-                if (ok) for (int i = 0; i < 3; i++) stream_->setParam(i, mrt3P_[i]);
+                if (ok) for (int i = 0; i < 4; i++) stream_->setParam(i, mrt3P_[i]);
                 state_.store(ok ? Ready : Failed);
             });
             return;
@@ -380,8 +472,8 @@ void MagentaSrc::power(bool on) {
                 if (readFloats(dir_ + "/" + slots[i].preset + ".emb", e) && (int)e.size() == kEmb) api.set_embedding(h, i, e.data());
                 else slots[i].preset.clear();
             }
-            lastChaos_ = lastFs_ = lastFn_ = -1; lastDb_ = 99; lastDrums_ = lastGate_ = -1;
-            std::memset(keyNote_, 0, sizeof keyNote_); keySent_ = -2;
+            lastChaos_ = lastFs_ = lastFn_ = -1; lastDb_ = 99; lastDrums_ = lastGate_ = lastTopK_ = -1;
+            std::memset(keyNote_, 0, sizeof keyNote_);
             for (float& w : lastW_) w = -1;
             haveNw_ = false;
             for (int i = 0; i < kSlots; i++) { sentOk_[i] = false; moving_[i] = false; }
@@ -403,6 +495,7 @@ void MagentaSrc::power(bool on) {
 }
 
 void MagentaSrc::play() {
+    if (nature.on.load()) { if (nature.ready.load() == 2) playing_.store(true); return; }
     if (state_.load() != Ready || playing_.load()) return;
     // while the model listens to a recording it starts itself when it is done:
     // asking it to start now would only hold this (the UI) thread until then
@@ -419,10 +512,11 @@ void MagentaSrc::pause() {
     if (!playing_.load()) return;
     playing_.store(false);
     while (inRead_.load()) usleep(500);
+    if (nature.on.load()) return;
     if (stream_) stream_->stop();
     if (h_ && !listening_.load()) api.stop(h_);
 }
-void MagentaSrc::restart() {
+void MagentaSrc::restart() { starts++;
     if (state_.load() != Ready) return;
     if (stream_) stream_->reset(); else if (h_) api.reset(h_);
 }
@@ -613,16 +707,24 @@ void MagentaSrc::allNotesOff() {
     std::memset(noteOn_, 0, sizeof noteOn_);
     held_.store(0);
     if (state_.load() == Ready && h_) api.all_notes_off(h_);
-    std::memset(keyNote_, 0, sizeof keyNote_); keySent_ = -2;      // the key's notes go down again on the next tick
+    std::memset(keyNote_, 0, sizeof keyNote_);      // the key's notes go down again on the next tick
 }
 
 void MagentaSrc::pushParams() {
-    if (chaos != lastChaos_) { api.set_param(h_, P_TEMP, chaos); lastChaos_ = chaos; }
-    if (followStyle != lastFs_) { api.set_param(h_, P_STYLE, followStyle); lastFs_ = followStyle; }
+    const float set = std::max(0.6f, chaos - std::max(0.0f, chaosCut));
+    const float temp = set + wake * std::max(0.0f, 1.6f - set), hold = followStyle + wake * std::min(0.0f, 1.2f - followStyle);
+    // The push out of silence is a high temperature. Over the model's usual hundred choices that also lets in
+    // sounds that do not belong, heard as skipping (31 dropouts in 26 s); over its twelve likeliest it is clean.
+    const int few = wake > 0.02f ? 12 : 100;
+    static const char* tune = getenv("AVA_TUNE"); float tH = hold, tT = temp; int tK = few; if (varyOn()) { tT += 0.06f + 0.08f * (float)std::sin(vary_ * 6.2832 / 37.0); tH = std::min(tH, 3.5f); if (wake < 0.02f) tK = 200; }      // held tightly to the same words it repeats itself (measured: the longest repeated phrase 0.35 -> 0.21) if (tune) sscanf(tune, "%f,%f,%d", &tH, &tT, &tK);
+    if (tK != lastTopK_) { api.set_param(h_, P_TOPK, (float)tK); lastTopK_ = tK; }
+    if (std::fabs(tT - lastChaos_) > 0.01f) { api.set_param(h_, P_TEMP, tT); lastChaos_ = tT; }
+    if (std::fabs(tH - lastFs_) > 0.02f) { api.set_param(h_, P_STYLE, tH); lastFs_ = tH; }
     pushKey();
     if (followNotes != lastFn_) { api.set_param(h_, P_NOTES, followNotes); lastFn_ = followNotes; }
     if (levelDb != lastDb_) { api.set_param(h_, P_DB, levelDb); lastDb_ = levelDb; }
-    if ((int)drums != lastDrums_) { api.set_param(h_, P_DRUMLESS, drums ? 0.0f : 1.0f); lastDrums_ = drums; }
+    const bool dr = drums && !drumsRest;
+    if ((int)dr != lastDrums_) { api.set_param(h_, P_DRUMLESS, dr ? 0.0f : 1.0f); lastDrums_ = dr; }
     if ((int)gate != lastGate_) { api.set_param(h_, P_GATE, gate ? 1.0f : 0.0f); lastGate_ = gate; }
 }
 
@@ -630,7 +732,7 @@ void MagentaSrc::pushWeights() {
     float w[kSlots], sum = 0;
     bool changed = false;
     for (int i = 0; i < kSlots; i++) {
-        const bool usable = !slots[i].preset.empty() || slots[i].text[0];
+        const bool usable = !slots[i].preset.empty() || (slots[i].text[0] && NatureSrc::find(slots[i].text) < 0);      // a recorded instrument plays itself: the model is not asked for it
         w[i] = usable ? slots[i].w * playG_[i] : 0.0f;
         sum += w[i];
         if (std::fabs(w[i] - lastW_[i]) > 0.002f) changed = true;
@@ -668,7 +770,7 @@ void MagentaSrc::pushWeights() {
 }
 
 void MagentaSrc::mrt3Param(int id, float v) {
-    if (id < 0 || id > 2) return;
+    if (id < 0 || id > 3) return;
     mrt3P_[id] = v;
     if (stream_ && state_.load() == Ready) stream_->setParam(id, v);
 }
@@ -694,7 +796,7 @@ void MagentaSrc::pushMrt3(float dt) {
         if (!lastStyle_.empty()) return; // like MRT2, hold the last blend
         active.push_back({{"text", "soft instrumental music"}, {"weight", 1}});
     }
-    std::string style = nlohmann::json({{"slots", active}, {"drums", drums}}).dump(
+    std::string style = nlohmann::json({{"slots", active}, {"drums", drums && !drumsRest}}).dump(
         -1, ' ', false, nlohmann::json::error_handler_t::replace);
     if (style != lastStyle_) { stream_->setStyle(style); lastStyle_ = style; }
 }
@@ -716,13 +818,34 @@ void MagentaSrc::tick(float dt) {
     }
     // when each instrument sounds: always, while something is held, or in slow waves
     wavT_ += dt;
+    if (playing_.load()) roamT_ += dt;
     for (int i = 0; i < kSlots; i++) {
         float tg = 1.0f, rate = 4.0f;
         if (slots[i].play == 1) { tg = touch ? 1.0f : 0.0f; rate = touch ? 2.5f : 0.9f; }
         else if (slots[i].play == 2) tg = 0.5f - 0.5f * std::cos(6.2831853f * (wavT_ / std::max(4.0f, wavesSec) + i * 0.21f));
+        if (pieceAt >= 0) { tg *= heard(i, pieceAt); if (looping) rate = 2.5f; }
+        tg *= bandGain[i];
         playG_[i] += (tg - playG_[i]) * std::min(1.0f, dt * rate);
     }
     if (baseStale_) { baseStale_ = false; for (int i = 0; i < kSlots; i++) loadBase(i); }   // so the panel knows what can be shaped before the model is loaded
+    {   // silent for a second and a half: wake it, quickly; music again: let it settle slowly (sooner than this and it falls silent again)
+        // Not when the quiet was asked for: while someone plays (SUPPORT takes spaceAll down) it is left alone, and sounds set to play little get longer to be silent.
+        float ws = 0, few = 0;
+        for (int i = 0; i < kSlots; i++) { const float w = slots[i].target * playG_[i]; ws += w; few += w * std::max(0.0f, -(slots[i].dens + bandDens[i])); }
+        few = ws > 1e-4f ? std::min(1.0f, few / ws) : 0.0f;
+        const float may = 1.0f - std::min(1.0f, std::max(0.0f, (-spaceAll - 0.15f) / 0.3f));
+        const bool lost = playing_.load() && !listening_.load() && !stream_ && quietFor.load() > 1.5f + 12.0f * few;
+        const float goal = lost ? may * (1.0f - 0.5f * few) : 0.0f;
+        wake += (goal - wake) * std::min(1.0f, dt / (lost || wake > may ? 0.6f : 25.0f));
+        if (!lost && wake < 0.004f) wake = 0;
+    }
+    for (int i = 0; i < NatureSrc::kLanes; i++) {
+        const Slot& q = slots[i]; const int v = q.preset.empty() ? natVoice(q) : -1; nature.want[i].store(v); { float r3[3], fp[3]; roamed(i, r3); felt(i, r3, fp); for (int a = 0; a < 3; a++) nature.pos[i][a].store(fp[a]); }
+        nature.gain[i].store(v < 0 || q.leaving ? 0.0f : q.w * (pieceAt >= 0 ? heard(i, pieceAt) : 1.0f));
+    }
+    if (playing_.load()) nature.tick();
+    handTick(dt);
+    if (nature.on.load()) { wake = 0; ahead = 1; dropped = 0; frameMs = 0; return; }
     if (state_.load() != Ready) return;
     if (stream_) {
         if (stream_->failed.load()) {
@@ -748,6 +871,9 @@ void MagentaSrc::tick(float dt) {
     else if (dropBase_ < 0) dropBase_ = raw;
     dropped = dropBase_ < 0 ? 0 : raw - dropBase_;
     if (listening_.load()) return;
+    // How much music is held ahead. A quarter of a second (what the library starts with) is less than one slow moment of
+    // the graphics chip, and each of those was heard as a stop. While somebody plays along it has to answer sooner.
+    bankT_ -= dt; if (playing_.load() && bankT_ <= 0) { bankT_ = 0.5f; api.bank(h_, chaosCut > 0.03f || held_.load() > 0 ? 0.9f : 2.5f); }
     pushParams();
     pushT_ += dt;
     if (wantCommit_) { for (float& w : lastW_) w = -1; }
@@ -773,12 +899,19 @@ bool MagentaSrc::readCb(void* self, float* L, float* R, int n) {
     if (!m->playing_.load(std::memory_order_relaxed)) return false;
     m->inRead_.store(true);
     bool ok = false;
-    if (m->playing_.load() && (m->stream_ || m->h_)) {
-        if (m->stream_) {
+    if (m->playing_.load() && (m->stream_ || m->h_ || m->nature.on.load())) {
+        const bool nat = m->nature.on.load();
+        if (nat) m->nature.render(L, R, n);
+        else if (m->stream_) {
             if (m->mic && m->guide.load()) m->mic->dryStereo(L, R, n);
             else { std::fill_n(L, n, 0.f); std::fill_n(R, n, 0.f); }
             m->stream_->read(L, R, n);
-        } else api.read(m->h_, L, R, n);
+        } else {
+            const float held = api.buffered(m->h_);
+            if (held < 0.03f) { if (m->primed_) m->primeT_ = 0; m->primed_ = false; } else if (!m->primed_) {      // one wait before it starts, never a row of short stops
+                m->primeT_ += n / 48000.0f; if (held > 0.8f || (held > 0.2f && m->primeT_ > 1.2f)) m->primed_ = true; }      // and never a wait without an end: how much can be held is not always 0.8 s
+            if (m->primed_) api.read(m->h_, L, R, n); else { std::fill_n(L, n, 0.f); std::fill_n(R, n, 0.f); }
+        }
         float pk = 0;
         for (int i = 0; i < n; i++) { float a = std::fabs(L[i]) + std::fabs(R[i]); if (a > pk) pk = a; }
         if (n > 0) {
@@ -786,7 +919,8 @@ bool MagentaSrc::readCb(void* self, float* L, float* R, int n) {
             double sq = 0;
             for (int i = 0; i < n; i++) { const float x = 0.5f * (L[i] + R[i]); sq += (double)x * x; }
             const float blk = (float)(sq / n), T = (float)n / 48000.0f;
-            m->agcMs_ += (blk - m->agcMs_) * (blk > m->agcMs_ ? std::min(1.0f, T / 0.25f) : std::min(1.0f, T / 3.0f));
+            m->agcMs_ += (blk - m->agcMs_) * (blk > m->agcMs_ ? std::min(1.0f, T / 0.25f) : std::min(1.0f, T / 1.2f));
+            m->quietFor.store(blk < 1.0e-5f ? std::min(60.0f, m->quietFor.load(std::memory_order_relaxed) + T) : blk > 3.0e-5f ? 0.0f : m->quietFor.load(std::memory_order_relaxed), std::memory_order_relaxed);      // under -50 dB: next to nothing (the leveller cannot make music of it)
             const float rms = std::sqrt(std::max(m->agcMs_, 1e-14f));
             m->rawDb.store(20.0f * std::log10(rms), std::memory_order_relaxed);
             // the leveller: the model's quiet styles come out 20 to 50 dB under full scale
@@ -794,7 +928,8 @@ bool MagentaSrc::readCb(void* self, float* L, float* R, int n) {
             // -18 dB, by 40 dB at the most. Under -66 dB there is nothing there to bring up
             // (only the model's noise), so the gain stays where it was.
             float g0 = m->agcGain_, g1 = g0;
-            if (m->autoLevel) {
+            if (nat) g0 = g1 = 1.0f;
+            else if (m->autoLevel) {
                 if (rms > 0.0005f) {
                     const float want = std::min(100.0f, std::max(1.0f, 0.125f / rms));
                     g1 = g0 + (want - g0) * std::min(1.0f, T / (want < g0 ? 0.4f : 1.6f));
@@ -804,10 +939,13 @@ bool MagentaSrc::readCb(void* self, float* L, float* R, int n) {
             } else g0 = g1 = 1.0f;
             const float j0 = m->journeyNow_;
             const float j1 = j0 + (std::min(1.0f, std::max(0.0f, m->journeyLevel.load(std::memory_order_relaxed))) - j0) * std::min(1.0f, T / 0.5f);
+            if (!nat) m->handFx(L, R, n);
             float opk = 0;
+            static thread_local std::vector<float> xl, xr; const bool also = !nat && m->nature.any(); if (also) { xl.resize(n); xr.resize(n); m->nature.render(xl.data(), xr.data(), n); }      // recorded instruments join the model
+            if (m->nature.feel) { m->nature.feel->level.store(m->journeyLevel.load(std::memory_order_relaxed)); if (!nat) m->nature.feel->mix(L, R, n); }
             for (int i = 0; i < n; i++) {
                 const float u = (float)i / (float)n, g = (g0 + (g1 - g0) * u) * (j0 + (j1 - j0) * u);
-                float l = L[i] * g, r = R[i] * g;
+                float l = L[i] * g, r = R[i] * g; if (also) { const float j = j0 + (j1 - j0) * u; l = l * 0.8f + xl[i] * j; r = r * 0.8f + xr[i] * j; }
                 // the last 3 dB are rounded off instead of cut
                 const float al = std::fabs(l), ar = std::fabs(r);
                 if (al > 0.7f) l = std::copysign(0.7f + 0.3f * std::tanh((al - 0.7f) / 0.3f), l);
@@ -839,7 +977,7 @@ bool MagentaSrc::readCb(void* self, float* L, float* R, int n) {
                 m->sideEnv_ += (wd - m->sideEnv_) * std::min(1.0f, T / 0.3f);
                 m->side.store(std::min(1.0f, m->sideEnv_ * 2.0f), std::memory_order_relaxed);
             }
-            m->agcGain_ = g1; m->journeyNow_ = j1;
+            if (!nat) m->agcGain_ = g1; m->journeyNow_ = j1;
             m->gainDb.store(20.0f * std::log10(std::max(g1, 1e-6f)), std::memory_order_relaxed);
             pk = opk;
         }
@@ -851,17 +989,46 @@ bool MagentaSrc::readCb(void* self, float* L, float* R, int n) {
     return ok;
 }
 
+Looper::Band MagentaSrc::crew() const {
+    Looper::Band b; const bool nat = nature.on.load(); bool any = false;
+    for (int i = 0; i < 5; i++) { const Slot& q = slots[i]; if (q.visit || q.leaving || (!q.text[0] && q.preset.empty())) continue; const int v = nat ? NatureSrc::find(q.text) : -1; const bool bed = nat ? (i == 0 || (v >= 0 && NatureSrc::voice(v).kind == NatureSrc::Deep)) : !any; any = true; b.add(i, bed); }
+    return b;
+}
+// the new sound of each round: it takes a place that has just gone quiet, and gives it back when the next round starts
+void MagentaSrc::looperTick() {
+    const bool nat = nature.on.load(); const Looper::At a = Looper::at(pieceAt * pieceSec, pieceSec); const Looper::Band b = crew();
+    const bool in = looping && playing_.load() && (a.kind == Looper::New || a.kind == Looper::Everyone || a.kind == Looper::Lead); const int at = in && nat ? Looper::swapped(b, a.round) : -1;
+    nature.pieceNow.store(looping ? pieceAt * pieceSec : -1.0); nature.pieceLen.store(pieceSec);
+    if (!in) newName[0] = 0;
+    for (int i = 0; i < 5; i++) if (i != at) slots[i].guest = -1;
+    if (at >= 0 && slots[at].guest < 0) {      // the same kind as the one it stands in for, and nobody who is already playing
+        const int own = NatureSrc::find(slots[at].text); const auto kind = own >= 0 ? NatureSrc::voice(own).kind : NatureSrc::Notes; std::vector<int> can;
+        for (int v = 0; v < NatureSrc::kVoices; v++) { bool busy = NatureSrc::voice(v).kind != kind; for (int i = 0; i < 5; i++) if (NatureSrc::find(slots[i].text) == v) busy = true; if (!busy) can.push_back(v); }
+        if (!can.empty()) { slots[at].guest = can[(a.round * 3 + own + 1 + (int)can.size()) % can.size()]; const std::string n = NatureSrc::voice(slots[at].guest).key; snprintf(newName, sizeof newName, "%s", n.substr(0, n.find(',')).c_str()); }
+    }
+    if (nat) { if (slots[4].visit) remove(4); return; }
+    static const char* kNew[8] = {"warm cello, long singing notes", "handpan, soft and slow", "harp arpeggios", "wooden flute, airy and slow", "soft choir, wordless", "marimba, soft and round", "electric piano, warm", "singing bowls"};
+    Slot& g = slots[4]; const char* want = kNew[(a.round * 3 + (int)(slots[0].text[0] + slots[1].text[0])) & 7]; for (int i = 0; i < 4; i++) if (!std::strncmp(slots[i].text, want, 5)) want = "glass harmonica, slow and shimmering";
+    if (in && !g.text[0] && g.preset.empty() && !g.leaving && a.kind == Looper::New) { g = Slot(); snprintf(g.text, sizeof g.text, "%s", want); g.visit = true; g.target = 0.6f; commitPrompts(); }
+    else if (g.visit && !in && !g.leaving) remove(4);
+    if (g.visit && in) { const std::string n = g.text; snprintf(newName, sizeof newName, "%s", n.substr(0, n.find(',')).c_str()); }
+}
+
 void MagentaSrc::save() {
     if (noSave) return;
     FILE* f = fopen((dir_ + "/session.txt").c_str(), "w");
     if (!f) return;
     fprintf(f, "tracks 2\nchaos %g\nstyle %g\nnotes %g\nlevel %g\ndrums %d\ngate %d\nglide %g\n", chaos, followStyle, followNotes, levelDb, (int)drums, (int)gate, glideSec);
     for (int i = 0; i < kSlots; i++)
-        fprintf(f, "slot %d %.3f %c %s\n", i, slots[i].target, slots[i].preset.empty() ? 'T' : 'R',
+        if (slots[i].visit) fprintf(f, "slot %d 0.000 T \n", i); else fprintf(f, "slot %d %.3f %c %s\n", i, slots[i].target, slots[i].preset.empty() ? 'T' : 'R',
                 slots[i].preset.empty() ? slots[i].text : slots[i].preset.c_str());
     for (int i = 0; i < kSlots; i++) fprintf(f, "pos %d %.3f %.3f %.3f\n", i, slots[i].pos[0], slots[i].pos[1], slots[i].pos[2]);
+    for (int i = 0; i < kSlots; i++) { const Slot& q = slots[i]; fprintf(f, "axes3 %d %.3f %.3f %.3f %.1f %d %d %d %d %d %d\n", i, q.span[0], q.span[1], q.span[2], q.roam, q.sty[0][0], q.sty[0][1], q.sty[1][0], q.sty[1][1], q.sty[2][0], q.sty[2][1]); }
     for (int i = 0; i < kSlots; i++) fprintf(f, "shape %d %d %.3f %d\n", i, slots[i].artic, slots[i].rot, slots[i].rotAxis);
-    fprintf(f, "space %.3f %.3f %.2f\nblend %g\nshdeg %g\ninfl %g %s\nkey %d %d\ngrid %g %g %g %g\nfeel %d %g %g\n", yaw, pitch, turn, blendSec, shDeg, infl, inflId.c_str(), key, mode, reach, followSec, viewTilt, viewDepth, (int)feel, feelTurn, feelDepth);
+    fprintf(f, "space %.3f %.3f %.2f\nblend %g\nshdeg %g\ninfl %g %s\nkey %d %d\ngrid %g %g %g %g %g\nfeel %d %g %g\n", yaw, pitch, turn, blendSec, shDeg, infl, inflId.c_str(), key, mode, reach, followSec, viewTilt, viewDepth, viewTurn, (int)feel, feelTurn, feelDepth);
+    for (int i = 0; i < kSlots; i++) if (slots[i].from > 0 || slots[i].to < 1) fprintf(f, "when %d %.4f %.4f\n", i, slots[i].from, slots[i].to);
+    for (int i = 0; i < kSlots; i++) { const Slot& q = slots[i]; if (q.role >= 0 || q.lo > 24 || q.hi < 96 || q.home >= 0 || q.dens != 0 || q.span[0] > 0 || q.span[1] > 0 || q.span[2] > 0)
+        fprintf(f, "part %d %d %d %d %d %.3f %.3f %.3f %.3f %g\n", i, q.role, q.lo, q.hi, q.home, q.dens, q.span[0], q.span[1], q.span[2], q.roam); }
     for (int i = 0; i < kSlots; i++) if (slots[i].play || slots[i].text2[0] || slots[i].name[0])
         fprintf(f, "made %d %d %.3f |%s|%s\n", i, slots[i].play, slots[i].mix, slots[i].name, slots[i].text2);
     fclose(f);
@@ -879,6 +1046,7 @@ void MagentaSrc::load() {
         char line[400];
         while (fgets(line, sizeof line, f)) {
             float v; int i, d; char kind; int off = 0;
+            int pr, pl, ph, pn; float pd, s0, s1, s2, rm;
             if (sscanf(line, "tracks %d", &d) == 1) v2 = d >= 2;
             else if (sscanf(line, "chaos %f", &v) == 1) chaos = v;
             else if (sscanf(line, "style %f", &v) == 1) followStyle = v;
@@ -887,13 +1055,20 @@ void MagentaSrc::load() {
             else if (sscanf(line, "drums %d", &d) == 1) drums = d != 0;
             else if (sscanf(line, "gate %d", &d) == 1) gate = d != 0;
             else if (sscanf(line, "glide %f", &v) == 1) glideSec = v;
+            else if (float sp3[3], rm; strncmp(line, "axes3 ", 6) == 0) { int w[6]; if (sscanf(line, "axes3 %d %f %f %f %f %d %d %d %d %d %d", &i, sp3, sp3 + 1, sp3 + 2, &rm, w, w + 1, w + 2, w + 3, w + 4, w + 5) == 11 && i >= 0 && i < kSlots) { for (int a = 0; a < 3; a++) { slots[i].span[a] = std::min(1.0f, std::max(0.0f, sp3[a])); for (int e = 0; e < 2; e++) slots[i].sty[a][e] = std::min(kStyleN - 1, std::max(0, w[a * 2 + e])); } slots[i].roam = std::min(120.0f, std::max(3.0f, rm)); } }
             else if (float a, b2, c2; sscanf(line, "pos %d %f %f %f", &i, &a, &b2, &c2) == 4 && i >= 0 && i < kSlots) { slots[i].pos[0] = a; slots[i].pos[1] = b2; slots[i].pos[2] = c2; }
             else if (float a, b2, c2; sscanf(line, "space %f %f %f", &a, &b2, &c2) == 3) { yaw = a; pitch = b2; turn = c2; }
             else if (sscanf(line, "blend %f", &v) == 1) blendSec = std::min(30.0f, std::max(1.0f, v));
             else if (char ib[200] = {0}; sscanf(line, "infl %f %199s", &v, ib) >= 1 && std::strncmp(line, "infl ", 5) == 0) { infl = std::min(1.0f, std::max(0.0f, v)); setInfluence(ib); }
             else if (int kk, mm; sscanf(line, "key %d %d", &kk, &mm) == 2) { key = kk < -1 || kk > 11 ? -1 : kk; mode = mm < 0 || mm >= kModes ? 0 : mm; }
-            else if (float g1, g2, g3, g4; sscanf(line, "grid %f %f %f %f", &g1, &g2, &g3, &g4) == 4) { reach = g1; followSec = g2; viewTilt = std::min(1.3f, std::max(0.15f, g3)); viewDepth = std::min(12.0f, std::max(2.2f, g4)); }
+            else if (float g1, g2, g3, g4, g5 = -0.62f; sscanf(line, "grid %f %f %f %f %f", &g1, &g2, &g3, &g4, &g5) >= 4) { reach = g1; followSec = g2; viewTilt = std::min(1.5708f, std::max(0.0f, g3)); viewDepth = std::min(60.0f, std::max(2.2f, g4)); viewTurn = std::min(3.14159f, std::max(-3.14159f, g5)); }   // the fifth (the turn) is missing in older pieces
             else if (float f1, f2; sscanf(line, "feel %d %f %f", &d, &f1, &f2) == 3) { feel = d != 0; feelTurn = std::min(3.1415927f, std::max(-3.1415927f, f1)); feelDepth = std::min(1.0f, std::max(0.0f, f2)); }
+            else if (sscanf(line, "when %d %f %f", &i, &s0, &s1) == 3 && i >= 0 && i < kSlots) { slots[i].from = std::min(0.98f, std::max(0.0f, s0)); slots[i].to = std::min(1.0f, std::max(slots[i].from + 0.02f, s1)); }
+            else if (sscanf(line, "part %d %d %d %d %d %f %f %f %f %f", &i, &pr, &pl, &ph, &pn, &pd, &s0, &s1, &s2, &rm) == 10 && i >= 0 && i < kSlots) {
+                Slot& q = slots[i];
+                q.role = pr < -1 || pr >= kRoles ? -1 : pr; q.lo = std::min(95, std::max(24, pl)); q.hi = std::min(96, std::max(q.lo + 1, ph)); q.home = pn < 0 || pn > 127 ? -1 : pn;
+                q.dens = std::min(1.0f, std::max(-1.0f, pd)); q.span[0] = std::min(1.0f, std::max(0.0f, s0)); q.span[1] = std::min(1.0f, std::max(0.0f, s1)); q.span[2] = std::min(1.0f, std::max(0.0f, s2)); q.roam = std::min(300.0f, std::max(3.0f, rm));
+            }
             else if (sscanf(line, "shdeg %f", &v) == 1) shDeg = std::min(8.0f, std::max(0.0f, v));
             else if (float mx; sscanf(line, "made %d %d %f |%n", &i, &d, &mx, &off) >= 3 && off > 0 && i >= 0 && i < kSlots) {
                 std::string rest = line + off;
@@ -955,6 +1130,8 @@ bool MagentaSrc::styleOf(const char*, const std::string&, std::vector<float>&) {
 void MagentaSrc::rebase(int) {}
 void MagentaSrc::remove(int i) { if (i >= 0 && i < kSlots) slots[i] = Slot(); }
 void MagentaSrc::tick(float) {}
+Looper::Band MagentaSrc::crew() const { return {}; }
+void MagentaSrc::looperTick() {}
 bool MagentaSrc::readCb(void*, float*, float*, int) { return false; }
 void MagentaSrc::save() {}
 void MagentaSrc::load() {}

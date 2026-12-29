@@ -1,0 +1,6 @@
+Field recordings, archive.org, each marked Public Domain by its page:
+ocean aporee_64543_74496 (Piotrek Zyla) · caves aporee_61033_70158 (Carlos Santos) · birds aporee_72289_84417 (kaoss012)
+wind aporee_18579_21581 (maciej janasik) · rain aporee_43527_49569 (thore.siebrands) · stream aporee_58884_67560 (beckhanspeter)
+night aporee_41451_47281 (asya87piano)
+Harp, kalimba, hand chimes, wine glasses: VCSL, github.com/sgossner/VCSL (CC0). Cooked by tools/make_nature.py.
+Piano, drums, shaker, claves: VCSL (CC0). Guitar: University of Iowa Electronic Music Studios (theremin.music.uiowa.edu). Synths made by tools/make_nature2.py.

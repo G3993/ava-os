@@ -14,6 +14,7 @@
 
 struct AnalyzerOut {
     std::atomic<float> bpm{120.0f};
+    std::atomic<float> bpmShown{0.0f};     // for reading: between the steps of the hop, 0 until a steady beat is heard
     std::atomic<float> midOctaveHz{55.0f};
     std::atomic<int>   keyIndex{9};        // 0=C .. 11=B (9=A)
     std::atomic<int>   keyMinor{0};
@@ -81,7 +82,7 @@ private:
     int fluxW_ = 0, fluxCount_ = 0;
     float fluxRunMax_ = 1e-6f;
     int samplesSinceOnset_ = 1 << 30;
-    float pendingOnset_ = 0.0f;
+    float pendingOnset_ = 0.0f, shown_ = 0.0f, shownNew_ = 0.0f; int shownMiss_ = 0, shownTurn_ = 0;
 
     // chroma
     float chroma_[12] = {0};

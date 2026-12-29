@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.24)
 project(AVAOS LANGUAGES C CXX)
 
+# plain `cmake -B build` used to leave the app without any optimisation
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -71,6 +76,7 @@ if(APPLE)
     ${AVA_WORKERS}
     src/capture_tap.mm
     src/audio_in.mm
+    src/jam_net.mm
     src/file_dialog.mm
     src/midi_in.mm
     src/midi_out.mm
@@ -107,7 +113,11 @@ if(APPLE)
   # shader library rides inside the bundle (Contents/Resources/shaders)
   add_custom_command(TARGET AVAOS POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
-      "${CMAKE_SOURCE_DIR}/shaders" "$<TARGET_BUNDLE_CONTENT_DIR:AVAOS>/Resources/shaders")
+      "${CMAKE_SOURCE_DIR}/shaders" "$<TARGET_BUNDLE_CONTENT_DIR:AVAOS>/Resources/shaders"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+      "${CMAKE_SOURCE_DIR}/assets/nature" "$<TARGET_BUNDLE_CONTENT_DIR:AVAOS>/Resources/nature"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+      "${CMAKE_SOURCE_DIR}/third_party" "$<TARGET_BUNDLE_CONTENT_DIR:AVAOS>/Resources/third_party")
   # Local builds are signed with a self-signed identity that stays the same from build to
   # build ("AVA Dev", in its own keychain ~/Library/Keychains/ava-dev.keychain-db), so macOS
   # keeps the microphone and system-audio permissions instead of asking again after every
@@ -137,7 +147,9 @@ elseif(WIN32)
   # shader library ships next to the exe (shaders/)
   add_custom_command(TARGET AVAOS POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
-      "${CMAKE_SOURCE_DIR}/shaders" "$<TARGET_FILE_DIR:AVAOS>/shaders")
+      "${CMAKE_SOURCE_DIR}/shaders" "$<TARGET_FILE_DIR:AVAOS>/shaders"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+      "${CMAKE_SOURCE_DIR}/third_party" "$<TARGET_FILE_DIR:AVAOS>/third_party")
 endif()
 
 target_include_directories(AVAOS PRIVATE ${json_SOURCE_DIR}/include)

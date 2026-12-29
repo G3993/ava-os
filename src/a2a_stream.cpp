@@ -86,6 +86,7 @@ void A2aStream::setStyle(const std::string& json) {
 void A2aStream::setParam(int id, float v) {
     if (!h_) return;
     if (id == 0) { role_ = (int)v; std::lock_guard<std::mutex> lk(mx_); if (pending_.empty()) pending_ = "{}"; cv_.notify_all(); }
+    else if (id == 3) api.set_param(H(h_), AVA_A2A_TEMPERATURE, std::min(2.0f, std::max(0.5f, v)));
     else if (id == 1) api.set_param(H(h_), AVA_A2A_LIVE_STYLE, std::min(1.0f, std::max(0.0f, v)));
     else if (id == 2) api.set_param(H(h_), AVA_A2A_OFFSET_FRAMES, std::min(5.0f, std::max(0.0f, v / 40.0f)));
 }

@@ -9,11 +9,14 @@
 // library or the weights the panel says what is missing and nothing else in
 // the app changes. Apple Silicon only.
 #pragma once
+#include "looper.h"
 #include <atomic>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "nature_src.h"
 
 class LiveJam;
 class Mrt3Backend;
@@ -28,6 +31,8 @@ public:
         char text[160] = {0};      // a description, when the slot is not a recording
         std::string preset;        // id of the recording it holds ("" = text)
         std::string label;         // the recording's name
+        int guest = -1;            // recordings: the sound that stands in for this one for a while
+        bool visit = false;        // the model: this instrument is only passing through (never saved)
         float w = 0.0f;            // where the fader is now (glides to target)
         float target = 0.0f;
         // where the sound sits in the sound space, each -1 .. 1 (0 0 0 = the plain instrument):
@@ -44,7 +49,26 @@ public:
         // when it sounds: 0 always · 1 while a pad or a key is held · 2 in slow waves by itself
         int play = 0;
         bool leaving = false;      // fading out: the slot empties itself when it has gone quiet
+        // its part in the piece, the way a player is told theirs:
+        // role -1 as it comes · 0 drone · 1 pad · 2 bass · 3 melody · 4 texture · 5 pulse · 6 bells
+        int role = -1;
+        int lo = 24, hi = 96;      // the notes it keeps between (MIDI; 24 .. 96 = no limit)
+        int home = -1;             // its own note, held for the model while it sounds (-1 = none)
+        float dens = 0.0f;         // how much it plays: -1 a note now and then .. 1 busy
+        // its range on the grid: how far its sound travels by itself to each side of where it was put
+        // (x soft to intense · y still to moving · z close to vast), and how long one journey across takes
+        float span[3] = {0.0f, 0.0f, 0.0f};
+        float roam = 24.0f;
+        // the words its three axes run between (kStyles): any word can stand against any other
+        int sty[3][2] = {{0, 1}, {2, 3}, {4, 5}};
+        // when it plays: it enters at `from` and has left by `to` (0 .. 1 of the piece)
+        float from = 0.0f, to = 1.0f;
     };
+    // each word's own opposite is its neighbour. at: where the word lies between dark and bright, still and moving, close and far, for what is heard at once
+    struct Style { const char* name; float at[3]; };
+    static constexpr int kStyleN = 22;
+    static const Style kStyles[kStyleN];
+    void felt(int i, const float v[3], float out[3]) const;     // slot i's place, in its own words, as dark/bright, still/moving, close/far
     static constexpr int kPlay = 3;
     bool touch = false;            // a pad or a key is held right now (set every frame by the app)
     float wavesSec = 28.0f;        // one wave of a "waves" instrument, in and out
@@ -52,6 +76,31 @@ public:
     void remove(int i);            // fade the instrument out, then empty its slot
     void rebase(int i);            // its sounds or its mix changed: glide to the new sound
     static constexpr int kArtic = 5;
+    static constexpr int kRoles = 7;
+    static const char* roleName(int r) { static const char* n[kRoles] = {"DRONE", "PAD", "BASS", "MELODY", "TEXTURE", "PULSE", "BELLS"}; return r < 0 || r >= kRoles ? "FREE" : n[r]; }
+    bool ranges() const { return rangeOk_; }                  // the register, space and role directions are installed
+    void roamed(int i, float out[3]) const;                   // slot i's place right now, travelling inside its range (before the turn)
+    // the whole band at once. spaceAll: -1 every instrument plays a note now and then .. 1 busy (0 = as written).
+    // chaosCut: taken off the wander while somebody is playing along. drumsRest: the drums sit out for now.
+    float pieceAt = -1.0f, pieceFade = 0.03f;      // where the piece is (0 .. 1, -1 = nothing is scheduled), and how much of it an entrance takes
+    static float window(const Slot& s, float t, float fade) {
+        const float f = fade < 0.001f ? 0.001f : fade;
+        const float a = s.from <= 0.002f ? 1.0f : (t - s.from) / f, b = s.to >= 0.998f ? 1.0f : (s.to - t) / f;
+        const float w = a < b ? a : b; return w < 0 ? 0.0f : w > 1 ? 1.0f : w;
+    }
+    // the piece as a looper would play it (looper.h)
+    bool looping = false; double pieceSec = 720; Looper::Band crew() const;
+    float heard(int i, float t) const { const float w = window(slots[i], t, pieceFade); return looping && !slots[i].visit && i < 5 ? w * Looper::presence(crew(), t * pieceSec, pieceSec, i) : w; }
+    int natVoice(const Slot& s) const { return s.guest >= 0 ? s.guest : NatureSrc::find(s.text); }      // who really plays in this place now
+    char newName[64] = {0}; void looperTick();
+    float spaceAll = 0.0f, chaosCut = 0.0f; bool drumsRest = false;
+    // the band (agent_band.h): how present each instrument is right now, and how much busier or calmer it plays
+    // The model can talk itself into silence: it hears its own quiet and carries that on, for minutes (measured, soft
+    // styles held tightly, from a cold start). While what it writes is silent, `wake` rises and it is held less tightly
+    // to its style and allowed to wander more, until there is music again; then both go back to what was set.
+    float wake = 0.0f;
+    std::atomic<float> quietFor{0.0f};      // seconds the model has written next to nothing
+    float bandGain[kSlots] = {1, 1, 1, 1, 1, 1}, bandDens[kSlots] = {0};
     float lean[3] = {0.0f, 0.0f, 0.0f};   // added to every instrument: the journey's curve pushes intensity with it
     static void spin(int axis, float ang, const float* in, float* out);
     Slot slots[kSlots];
@@ -77,6 +126,8 @@ public:
     // the key the music is held to, so an instrument in that key can play along:
     // key -1 = free, else the tonic (0 = C .. 11 = B); mode = which scale on that tonic
     int key = -1, mode = 0;
+    int songKey = -1, songMode = 0;      // playing along with a song: its key stands in for the piece's own (never saved)
+    double vary_ = 0; bool varyOn() const;      // how long the piece has been changing its phrases
     static constexpr int kModes = 7;
     static const char* modeName(int m) { static const char* n[kModes] = {"major", "minor", "dorian", "mixolydian", "lydian", "phrygian", "harmonic minor"}; return n[m < 0 || m >= kModes ? 0 : m]; }
     static int modeMask(int m) {          // bit i set = i semitones above the tonic is in the scale
@@ -86,7 +137,7 @@ public:
     int keyVoicing = 1;            // which notes hold the key: 0 tonic and fifth · 1 the tonic chord · 2 the whole scale
     // the sound grid: how far its edge pulls the sound, and how quickly the sound follows a move (seconds)
     float reach = 0.6f, followSec = 0.5f;
-    float viewTilt = 0.60f, viewDepth = 4.2f;      // how the grid is looked at (the panel only)
+    float viewTilt = 0.60f, viewDepth = 4.2f, viewTurn = -0.62f;      // how the grid is looked at (the panel only)
     // feel the form: the body lies through the picture of the music (head at the top, feet at the bottom) and
     // every zone is as strong as the form reaches towards it. feelTurn = which side of the form the body lies on
     // (radians), feelDepth = how much of it is felt (0 = every zone alike).
@@ -130,12 +181,14 @@ public:
     bool installed(std::string* why = nullptr);
     void setDirs(const std::string& appSupportMagenta);   // presets + the library
 
-    int state() const { return state_.load(); }
+    NatureSrc nature;              // real recordings in place of the model, while nature.on
+    int state() const { if (!nature.on.load()) return state_.load(); const int r = nature.ready.load(); return r == 2 ? Ready : r == 3 ? Failed : Loading; }
     std::string status();          // one line for the panel
     void power(bool on);           // on: loads the model on a worker (seconds)
     bool playing() const { return playing_.load(); }
     void play();
     void pause();
+    int starts = 0;                // how many times it was started over (a held phrase belongs to one of them)
     void restart();                // back to the start of the context, no click
 
     // sources
@@ -185,10 +238,18 @@ public:
     float ahead = 0;               // seconds of sound held ahead of what is heard
 
 private:
+    float primeT_ = 0;
+    // the hand on the grid, heard at once. The model answers a move only after seconds (what it already made has to play
+    // out first), so the sound itself is bent the moment a dot moves, and the model grows into it underneath
+    std::atomic<float> hand_[3] = {}; float handWas_[kSlots][3] = {{0}}; bool handInit_ = false;
+    void handTick(float dt);
+    void handFx(float* L, float* R, int n);
+    float hz_[3] = {0}, hs_[12] = {0}, hd_[4] = {0}; double hph_ = 0; std::vector<float> hl_[4]; int hp_[4] = {0};
+    bool primed_ = false;          // audio thread: enough is held ahead to start
     bool openLib();
     std::string python_, lastStyle_, a2aLib_;
     bool mrt3_ = false, native_ = false;
-    float mrt3P_[3] = {-2.0f, 0.0f, 60.0f};
+    float mrt3P_[4] = {-2.0f, 0.0f, 60.0f, 1.0f};
     Mrt3Backend* stream_ = nullptr;
     void pushMrt3(float dt);
     void pushParams();
@@ -200,14 +261,16 @@ private:
     std::vector<float> axis_[3], base_[kSlots], sent_[kSlots];
     bool sentOk_[kSlots] = {false}, moving_[kSlots] = {false};
     float crossT_[kSlots] = {0};
-    int keySent_ = -2, modeSent_ = -1, voiceSent_ = -1; bool keyNote_[128] = {false};
+    bool keyNote_[128] = {false};
     void pushKey();
     std::vector<float> inflEmb_; bool inflOk_ = false;
     float bLp_[kBands] = {0}, bEnv_[kBands] = {0}, bSlow_[kBands] = {0}, sideEnv_ = 0;       // seconds left of a slow crossover to a new sound
     float playG_[kSlots] = {1, 1, 1, 1, 1, 1}, wavT_ = 0.0f;
     bool axesOk_ = false, hasBase_[kSlots] = {false}, haveNw_ = false, baseStale_ = true;
     float lastP_[kSlots][3] = {{0}}, nw_[kSlots] = {0};
-    std::vector<float> artic_[kArtic];
+    std::vector<float> artic_[kArtic], range_[2], role_[kRoles];
+    std::vector<float> styles_, styAxis_[kSlots][3]; int styHad_[kSlots][3] = {{0}};
+    bool rangeOk_ = false; float roamT_ = 0.0f;
     bool articOk_ = false;
     int lastArt_[kSlots] = {-1, -1, -1, -1, -1, -1};
     std::string dir_;
@@ -223,10 +286,10 @@ private:
     std::atomic<bool> jammed_{false};
     std::string msg_;
     std::thread worker_;
-    float refreshT_ = 0;
+    float refreshT_ = 0, bankT_ = 0;
     std::string lastText_[kSlots]; bool textsSent_ = false;
     float pushT_ = 0, lastChaos_ = -1, lastFs_ = -1, lastFn_ = -1, lastDb_ = 99;
-    int lastDrums_ = -1, lastGate_ = -1;
+    int lastDrums_ = -1, lastGate_ = -1, lastTopK_ = -1;
     float lastW_[kSlots] = {-1, -1, -1, -1, -1, -1};
     bool wantCommit_ = false;
     bool textEmb_[kSlots] = {false};   // the slot was given a ready-made style for its description

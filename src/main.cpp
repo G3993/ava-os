@@ -29,6 +29,8 @@
 #include "engine.h"
 #include "capture_tap.h"
 #include "audio_out.h"
+#include "omni_synth.h"
+#include "orbit_synth.h"
 #include "air_out.h"
 #include "stem_player.h"
 #include "magenta_src.h"
@@ -39,6 +41,9 @@
 #include <CoreAudio/CoreAudio.h>
 #endif
 #include "shaderhost.h"
+#include "sound_canvas.h"
+#include <deque>
+#include <map>
 #include "video_src.h"
 #include "icon_mark.h"
 #ifdef __APPLE__
@@ -75,11 +80,13 @@ static StemRecorder gRec;       // Create > record: the music and the five zones
 static std::string gPlayerMsg;  // last load result for the Play tab
 static StereoRing gInRing;   // live input from the interface (guitar, mic…)
 static InputUnit gIn;
+static JamNet gJamNet;           // the other computer's sound over the USB-C cable
 static bool gInOn = true;   // on by default: input 1 (the guitar jack) feeds the engine
 static std::vector<OutDevice> gDevices;
 static int gSelDevice = -1;
 static int gActiveTab = 0;
-static int gMode = 0;        // right card: 0 Audio · 1 Visual · 2 Artifact
+static int gMode = 0;        // right card: 0 Audio · 1 Visual · 2 Artifact · 3 OmniSynth, 4 Orbits (pages of Artifact)
+static bool gMini = false;   // floating always-on-top octagon
 static int gArtifactTab = 3; // Artifact opens on Create (3); 0 Tune · 1 Sounds · 2 Play (stem sets + live DAW)
 static float gZoneSlider[NZONES] = {0.65f, 0.6f, 0.8f, 0.75f, 0.75f};
 static float gEdgeFade = 0.0f; // vignette on the shader/projector output
@@ -94,6 +101,7 @@ static double gShaderT0 = 0;
 // single "Balance" control drives grounding/uplift (all presets are complementary)
 static std::atomic<float> gBalance{0.5f};
 static ImFont* gFontSmall = nullptr;
+static ImFont* gFontBig = nullptr;      // 26: the question on Create, the BPM
 
 // inset a convex polygon by a fixed pixel margin (equal padding on every edge)
 static void insetConvexPoly(const ImVec2* p, int n, float g, ImVec2* out) {
@@ -309,6 +317,48 @@ static void loadIO() {
     if (gSavedOutName.empty()) return;
     for (int i = 0; i < (int)gDevices.size(); i++)
         if (gDevices[i].name == gSavedOutName) { gSelDevice = i; fprintf(stderr, "[output] remembered: %s\n", gSavedOutName.c_str()); break; }
+}
+// James (the other Mac): on/off, volume, buffer and whether it is heard, remembered in james.txt
+static bool gJamesOn = true;
+static void saveJames() {
+    if (getenv("AVA_PULL") || getenv("AVA_SHOT")) return;
+    if (FILE* f = fopen(appSupportFile("james.txt").c_str(), "w")) { fprintf(f, "%d %.3f %.1f %d\n", (int)gJamesOn, gJamNet.volume.load(), gJamNet.bufferMs.load(), (int)gJamNet.hear.load()); fclose(f); }
+}
+static void setJames(bool on) {
+    gJamesOn = on;
+#ifdef __APPLE__
+    if (on) { gJamNet.start(); gOut.net = &gJamNet; } else gJamNet.stop();      // stopped, it runs dry and fades by itself
+#endif
+}
+// James's Audio Link app, when it is open on this Mac: its sound alone, for the bed (it plays into the room by itself)
+#ifdef __APPLE__
+static SystemTap gLinkTap; static StereoRing gLinkRing; static std::atomic<bool> gLinkRun{false}; static std::thread gLinkTh;
+static void linkStart() {
+    if (gLinkRun.exchange(true)) return;
+    gLinkRing.init(48000); gLinkTap.onlyBundle = "com.etherea.AudioLink"; gOut.linkRing = &gLinkRing;
+    gLinkTh = std::thread([] {
+        int k = 0; bool said = false;
+        while (gLinkRun.load()) {
+            if (k++ % 10 == 0) {
+                const bool want = gJamesOn && gOut.running();
+                if (gLinkTap.running() && (!want || gLinkTap.targetChanged())) { gOut.linkOn.store(false); std::this_thread::sleep_for(std::chrono::milliseconds(60)); gLinkTap.stop(); said = false; }
+                if (want && !gLinkTap.running()) { if (gLinkTap.start(&gLinkRing)) { gOut.linkOn.store(true); if (!said) fprintf(stderr, "[james] listening to Audio Link\n"); said = true; } else if (!gLinkTap.waiting.load() && !said) { said = true; fprintf(stderr, "[james] Audio Link: %s\n", gLinkTap.lastError.c_str()); } }
+                gOut.linkInTap.store(gTap.running() && gTap.onlyBundle.empty());
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        gOut.linkOn.store(false); gLinkTap.stop();
+    });
+}
+static void linkStop() { gLinkRun.store(false); if (gLinkTh.joinable()) gLinkTh.join(); }
+#endif
+static void loadJames() {
+    if (FILE* f = fopen(appSupportFile("james.txt").c_str(), "r")) { int on = 1, h = 1; float v = 1, b = 20; if (fscanf(f, "%d %f %f %d", &on, &v, &b, &h) == 4) { gJamesOn = on != 0; gJamNet.volume.store(std::min(2.0f, std::max(0.0f, v))); gJamNet.bufferMs.store(std::min(150.0f, std::max(5.0f, b))); gJamNet.hear.store(h != 0); } fclose(f); }
+    if (!getenv("AVA_JAM_IF") && (getenv("AVA_PULL") || getenv("AVA_SHOT"))) return;      // a test run leaves the cable to the real app
+    setJames(gJamesOn);
+#ifdef __APPLE__
+    gOut.linkVol.store(gJamNet.volume.load()); linkStart();
+#endif
 }
 static void setInput(bool on) {
     gInOn = on;
@@ -684,6 +734,7 @@ static void restartAudioAsync() {
     }).detach();
 }
 static void startAudio() {
+    if (getenv("AVA_SHOT") && getenv("AVA_MUTE")) return;      // a test of the buttons makes no sound
     // engine + tap are 48 kHz; a 44.1k interface starves the tap → grainy
     if (gSelDevice >= 0 && gSelDevice < (int)gDevices.size()) setDeviceRate(gDevices[gSelDevice].id, 48000.0);
     if (!gTap.running()) startTapAsync();
@@ -1091,9 +1142,10 @@ static void shadedDisc(ImDrawList* dl, ImVec2 c, float r, ImVec2 cc, ImU32 colCe
 // light blue: the colour of the signal light in the beads
 // (the circle bed is black and white: there the light is plain white)
 static bool gLampMono = false;
+static float gLampCol[3] = {150 / 255.0f, 205 / 255.0f, 1.0f};      // the lamps' colour (the octagon sets each ring's own, as on the canvas)
 static inline ImU32 LB(float a) {
     int al = (int)(255 * std::min(1.0f, std::max(0.0f, a)));
-    return gLampMono ? IM_COL32(255, 255, 255, al) : IM_COL32(150, 205, 255, al);
+    return gLampMono ? IM_COL32(255, 255, 255, al) : IM_COL32((int)(255 * gLampCol[0]), (int)(255 * gLampCol[1]), (int)(255 * gLampCol[2]), al);
 }
 
 // a small glass bead lit from the upper left. `sig` is the signal passing
@@ -1126,10 +1178,10 @@ static void rippleDot(ImDrawList* dl, ImVec2 c, float r0, float sig, float lvl, 
     // the sphere: grey glass when dark, light blue from within when lit
     ImVec2 light(c.x - r * 0.35f, c.y - r * 0.38f);
     auto mixc = [&](float g, float bl) {                     // grey g (0..1) blended toward light blue by bl
-        float lr = gLampMono ? 1.0f : 150 / 255.0f, lg = gLampMono ? 1.0f : 205 / 255.0f;
+        const float lr = gLampMono ? 1.0f : gLampCol[0], lg = gLampMono ? 1.0f : gLampCol[1], lb = gLampMono ? 1.0f : gLampCol[2];
         int R_ = (int)(255 * (g * (1 - bl) + lr * bl));
         int G_ = (int)(255 * (g * (1 - bl) + lg * bl));
-        int B_ = (int)(255 * (g * (1 - bl) + 255 / 255.0f * bl));
+        int B_ = (int)(255 * (g * (1 - bl) + lb * bl));
         return IM_COL32(R_, G_, B_, 255);
     };
     shadedDisc(dl, c, r, light, mixc(0.55f + 0.45f * on, 0.85f * on), mixc(0.10f + 0.20f * on, 0.9f * on), segs);
@@ -2058,9 +2110,16 @@ static void glassSlab(ImDrawList* dl, const ImVec2* p, int n, float r, int a, fl
     }
 }
 
+static bool gBedCore = true;      // the bed draws its own middle; beside the canvas the five channels meet there instead
+static void harmonicBead(ImDrawList* dl, ImVec2 c, float r0, float sig, float lvl);
+static const bool lampTest = getenv("AVA_LAMP_TEST") != nullptr;      // screenshots: every lamp lit
+static const float* zoneTone(int row);      // the canvas's colour for a row: 0 head · 1 heart · 2 belly · 3 root · 4 feet
+static int zoneRow(int z) { return z == HEAD ? 0 : z == HEART ? 1 : z == BELLY ? 2 : z == ROOT ? 3 : 4; }
+static void lampTone(int row) { static const float plain[3] = {150 / 255.0f, 205 / 255.0f, 1.0f}; static const float cool[5][3] = {{0.95f, 0.97f, 1.0f}, {0.80f, 0.89f, 1.0f}, {0.64f, 0.80f, 1.0f}, {0.50f, 0.70f, 1.0f}, {0.38f, 0.60f, 1.0f}}; const float* t = row < 0 ? plain : cool[std::min(4, row)]; for (int i = 0; i < 3; i++) gLampCol[i] = t[i]; }
 static void drawOctagon(ImDrawList* dl, ImVec2 c, float R) {
     if (gCircleBed) { drawCircleBed(dl, c, R); return; }
     if (gOctStyle == 2) return;                // hidden (Display > Octagon)
+    struct Mono { bool was = gLampMono; Mono() { if (gMode == 0) gLampMono = true; } ~Mono() { gLampMono = was; } } mono;      // on the AUDIO page every light is white, and the harmonic black and white
     const bool outline = gOctStyle == 1;       // outlines only, minimal fill
     // zone per ring: center pad = FEET, then ROOT→HEAD outward (grounded
     // layout — same order as the MIDI zone pads)
@@ -2174,6 +2233,7 @@ static void drawOctagon(ImDrawList* dl, ImVec2 c, float R) {
         sigPk[z] = std::max(pk, 0.02f);
     }
     auto sigAt = [&](int z, int k) {
+        if (lampTest) return 0.75f * std::sin(k * 0.785f + z * 1.3f);
         return gEngine.vibScope[z][(sW - 1 - k * tapStep + sN) % sN] / sigPk[z]
              * std::min(1.0f, gEngine.meter[2 + z].load() * 4.0f);   // silent zone = dark, whatever the buffer holds
     };
@@ -2210,6 +2270,7 @@ static void drawOctagon(ImDrawList* dl, ImVec2 c, float R) {
             }
 
             // bead embedded in the slice: dark when idle, lit + rippling when the zone fires
+            lampTone(zoneRow(ringZone[ring]));
             rippleDot(dl, ctr, 3.6f, sigAt(ringZone[ring], k), lvl, k * 0.37f + ring * 0.9f);
         }
     }
@@ -2232,7 +2293,9 @@ static void drawOctagon(ImDrawList* dl, ImVec2 c, float R) {
                             held ? IM_COL32(255, 255, 255, 230) : IM_COL32(255, 255, 255, 90), held ? 2.5f : 1.0f);
         else
             glassSlab(dl, pts, 8, roundR * 1.4f, std::min(a, 252), lvl, held, slabDepth, held ? 1.0f : 0.0f);
-        rippleDot(dl, outline ? c : ImVec2(c.x, c.y - slabDepth * 0.5f + (held ? slabDepth * 0.55f : 0.0f)), 8.0f, sigAt(FEET, 0), lvl, 0.0f);
+        lampTone(4);
+        if (gBedCore) harmonicBead(dl, outline ? c : ImVec2(c.x, c.y - slabDepth * 0.5f + (held ? slabDepth * 0.55f : 0.0f)), std::min(24.0f, std::max(11.0f, R * 0.070f)), sigAt(FEET, 0), lvl);
+        lampTone(-1);
     }
 }
 
@@ -2533,16 +2596,22 @@ static void keyReleaseSlot(LaunchSlot sl) {
         stopVfx();
     }
 }
+#include "artifact_ui.inc"
+#include "omni_ui.inc"
+#include "orbit_ui.inc"
 static void keyboardLauncher() {
     ImGuiIO& io = ImGui::GetIO();
+    const bool omni = gMode == 3 && !gMini;      // there the same keys play notes
     // Keys count only once the window has been focused for a moment: a
     // keystroke meant for the app you were typing in when AVA opened must
     // not fire the whole bed. Losing focus lets go of everything held, so a
     // key-up that never reaches us cannot leave a pad sounding forever.
     static double focusedSince = -1.0;
     bool focused = glfwGetWindowAttrib(glfwGetCurrentContext(), GLFW_FOCUSED) == GLFW_TRUE;
-    if (!focused) {
-        focusedSince = -1.0;
+    if (!focused) omKeysUp();
+    const bool orbits = gMode == 4 && !gMini;    // and there they play, stop and undo
+    if (!focused || omni || orbits) {
+        if (!focused) focusedSince = -1.0;
         bool any = gKeySpace;
         for (int r = 0; r < 4 && !any; r++) for (int k = 0; k < 8; k++) any |= gKeyDown[r][k];
         if (any) {
@@ -2550,16 +2619,18 @@ static void keyboardLauncher() {
                 if (gKeyDown[r][k]) { gKeyDown[r][k] = false; keyReleaseSlot(launchSlot(kKeyRowRing[r], k)); }
             if (gKeySpace) { gKeySpace = false; int cur = std::min(std::max(gEngine.params.padPatch.load(), 0), NPATCHES - 1); keyReleaseSlot({0, cur}); }
         }
-        return;
+        if (!focused) return;
     }
     if (focusedSince < 0) focusedSince = glfwGetTime();
     if (glfwGetTime() - focusedSince < 0.4) return;
-    if (io.WantTextInput) return;
+    if (io.WantTextInput) { omKeysUp(); return; }
     static const ImGuiKey rows[4][8] = {
         {ImGuiKey_1, ImGuiKey_2, ImGuiKey_3, ImGuiKey_4, ImGuiKey_5, ImGuiKey_6, ImGuiKey_7, ImGuiKey_8},
         {ImGuiKey_Q, ImGuiKey_W, ImGuiKey_E, ImGuiKey_R, ImGuiKey_T, ImGuiKey_Y, ImGuiKey_U, ImGuiKey_I},
         {ImGuiKey_A, ImGuiKey_S, ImGuiKey_D, ImGuiKey_F, ImGuiKey_G, ImGuiKey_H, ImGuiKey_J, ImGuiKey_K},
         {ImGuiKey_Z, ImGuiKey_X, ImGuiKey_C, ImGuiKey_V, ImGuiKey_B, ImGuiKey_N, ImGuiKey_M, ImGuiKey_Comma}};
+    if (omni) { omKeys(rows, true); return; }
+    if (orbits) { obKeys(); return; }
     for (int r = 0; r < 4; r++)
         for (int k = 0; k < 8; k++) {
             bool down = ImGui::IsKeyDown(rows[r][k]);
@@ -2721,11 +2792,12 @@ static float curveAt(float t) {
 // picking a mood, even while the music plays, encodes nothing.
 struct MagMood { const char* name; const char* desc; bool drums; const char* snd[4]; float lvl[4]; int minutes; int arc; };
 // the journey shapes a mood can start with
-static const float kMagArc[4][5][2] = {
+static const float kMagArc[5][5][2] = {
     {{0, 0.30f}, {0.30f, 0.55f}, {0.70f, 0.25f}, {1, 0.04f}, {-1, 0}},      // 0 settle: down into near silence
     {{0, 0.15f}, {0.35f, 0.90f}, {0.70f, 0.30f}, {1, 0.70f}, {-1, 0}},      // 1 wave: up, down, and up again
     {{0, 0.12f}, {0.55f, 0.60f}, {0.85f, 1.00f}, {1, 0.20f}, {-1, 0}},      // 2 build: a long climb, a peak, a landing
     {{0, 0.10f}, {0.50f, 0.95f}, {1, 0.06f}, {-1, 0}, {-1, 0}},             // 3 arc: out of silence and back to it
+    {{0, 0.50f}, {0.35f, 0.85f}, {0.60f, 0.65f}, {0.85f, 0.90f}, {1, 0.20f}},   // 4 a day outside: always there, never empty
 };
 static const MagMood kMagMoods[] = {
     {"Deep rest", "slow deep ambient music for rest, warm and low", false, {"singing bowls", "deep sub bass drone", "soft choir, wordless", "harp arpeggios"}, {0.6f, 0.45f, 0.35f, 0}, 12, 0},
@@ -2738,7 +2810,15 @@ static const MagMood kMagMoods[] = {
     {"Rise", "uplifting, building energy, euphoric", true, {"tight acoustic drum kit", "picked electric bass", "grand piano, romantic", "bright brass section"}, {0.45f, 0.45f, 0.5f, 0}, 6, 2},
     {"Jazz lounge", "late night jazz lounge, smoky and relaxed", true, {"brushed jazz drums", "walking upright bass", "rhodes electric piano", "tenor saxophone"}, {0.4f, 0.5f, 0.45f, 0.35f}, 12, 1},
     {"Cinematic", "epic cinematic score, slow build to a huge climax", true, {"slow string orchestra", "low toms, slow and wide", "soft choir, wordless", "bright brass section"}, {0.6f, 0.3f, 0.35f, 0}, 20, 2},
+    // what a piece is for: the opening screen's choices. Low sounds first, because the bed is where it is felt
+    {"Energize", "energizing vibroacoustic journey, deep pulsing low end, rising momentum", true, {"slow heartbeat pulse, very low", "moog bass, round and slow", "low toms, slow and wide", "granular shimmer"}, {0.55f, 0.5f, 0.4f, 0.25f}, 12, 2},
+    {"Heal", "healing vibroacoustic journey, deep warm sub bass waves and long silences", false, {"deep sub bass drone", "singing bowls", "soft choir, wordless", "slow string orchestra"}, {0.6f, 0.5f, 0.3f, 0.25f}, 20, 0},
+    {"Motivate", "motivating vibroacoustic journey, steady low drums building to a peak", true, {"low toms, slow and wide", "moog bass, round and slow", "slow string orchestra", "grand piano, romantic"}, {0.5f, 0.5f, 0.4f, 0.3f}, 12, 2},
+    {"Inspire", "inspiring vibroacoustic journey, vast slow swells of low sound opening into light", false, {"deep ocean sub bass drone, slow swells", "slow string orchestra", "soft choir, wordless", "harp arpeggios"}, {0.55f, 0.5f, 0.35f, 0.25f}, 20, 3},
+    {"Nature", "real recordings: sea, birds, kalimba, wine glasses, the deep", false, {"ocean waves, slow", "birds in the woods", "kalimba, soft and slow", "wine glasses, long and pure"}, {0.75f, 0.6f, 0.65f, 0.55f}, 12, 4},
 };
+static const int kNature = 14;
+static const int kIntent[6] = {14, 10, 11, 12, 13, 9};      // Nature, Energize, Heal, Motivate, Inspire, Cinematic
 static const int kMagMoodN = (int)(sizeof kMagMoods / sizeof kMagMoods[0]);
 static int gMood = -2;                      // the mood this piece started from (-1 = a blank piece, -2 = never chosen)
 // instruments you built and kept: two sounds melted together, a way of playing, a place in the sound space
@@ -2751,7 +2831,7 @@ static bool gMyInstrLoaded = false;
 static std::vector<MagBlock> gPiece;
 static int gPieceSel = -1, gPieceAt = -1;
 static double gPieceT = 0;
-static bool gPiecePlaying = false, gPieceLoop = false;
+static bool gPiecePlaying = false, gPieceLoop = false; static bool gJamSong = false;      // the piece plays on top of the song in Spotify
 static std::string gMagRecMsg, gMagRecFolder;
 static double pieceLen() { double t = 0; for (auto& b : gPiece) t += b.sec; return t; }
 // the body mix: how much of the generated music each of the five channels gets
@@ -2807,6 +2887,14 @@ static void setPieceLen(double sec) {
     for (auto& b : gPiece) b.sec = (float)std::min(1200.0, std::max(5.0, b.sec * sec / len));
     gPieceT = at * pieceLen(); gPieceAt = -1;
 }
+// what is heard of the curve: when the piece loops, its last stretch bends to where it starts, so the circle closes
+static float curveHeard(float t) {
+    float v = curveAt(t);
+    if (gPieceLoop && t > 0.92f && !gCurve.empty()) { float u = std::min(1.0f, (t - 0.92f) / 0.08f); u = u * u * (3 - 2 * u); v += (gCurve.front().y - v) * u; }
+    return v;
+}
+static int gScoreView = 0;              // the lanes show: 0 what is coming while it plays, everything when stopped · 1 everything · 2 what is coming
+static int gCreatePage = 0;             // Create: 0 choose what it is for · 1 the bed and play · 2 the tools
 // how loud the journey is at a height of its curve: the top is full, most of the way
 // down is only softer, and the very bottom is near silence (about 30 dB under)
 static float journeyGain(float c) { return 0.03f + 0.97f * std::pow(std::min(1.0f, std::max(0.0f, c)), 0.45f); }
@@ -3063,7 +3151,22 @@ static void magJourney(int j, int song) {
 // is switched: instruments that stay keep their level, the ones that change melt
 // from the old sound into the new one, the ones that go fade out. At rest the mood
 // also brings its own length and journey; while it plays, the journey under way is kept.
+static std::string natureDir() {
+#ifdef __APPLE__
+    char exe[2048]; uint32_t sz = sizeof exe; struct stat st{};
+    if (_NSGetExecutablePath(exe, &sz) == 0) { const std::string c = std::string(dirname(exe)) + "/../Resources/nature"; if (stat(c.c_str(), &st) == 0) return c; }
+#endif
+#ifdef AVA_ASSETS_DIR
+    return AVA_ASSETS_DIR "/nature";
+#else
+    return "nature";
+#endif
+}
 static void magMood(int m) {
+    const bool nat = m == kNature;
+    if (nat != gMagenta.nature.on.load() && gMagenta.playing()) gMagenta.pause();      // the model and the recordings do not cross over: press play again
+    gMagenta.nature.on.store(nat); if (nat) gMagenta.nature.load(natureDir());
+    gMagenta.infl = 0;                    // a new piece is its own: no song from another day bends it
     const bool live = gMagenta.playing();
     const int last = MagentaSrc::kSlots - 1;
     gJourney = -1; gMagSongName.clear(); gMagPendingContinue.clear(); gMagRadioName.clear();
@@ -3080,6 +3183,16 @@ static void magMood(int m) {
         sl.w = was; sl.target = lv;
     }
     if (gMood >= 0) gMagenta.drums = kMagMoods[gMood].drums;
+    // a new piece is already a composition: its instruments come in one after the other, and the later ones leave first
+    if (gMood >= 0 && !live) {
+        static const float kIn[4] = {0.0f, 0.10f, 0.24f, 0.42f}, kOut[4] = {1.0f, 1.0f, 0.90f, 0.78f};
+        for (int k = 0; k < 4; k++) if (gMagenta.slots[k].text[0]) { gMagenta.slots[k].from = kIn[k]; gMagenta.slots[k].to = kOut[k]; }
+    }
+    if (nat) {      // five sounds, all of them there within the first half minute, to the end
+        static const float kIn[5] = {0, 0.008f, 0.02f, 0.035f, 0}; MagentaSrc::Slot& d = gMagenta.slots[4]; const float was = live ? d.w : 0; d = MagentaSrc::Slot();
+        snprintf(d.text, sizeof d.text, "%s", NatureSrc::voice(NatureSrc::kDeep).key); d.w = was; d.target = 0.7f; gMagenta.slots[last] = MagentaSrc::Slot();
+        for (int k = 0; k < 5; k++) { gMagenta.slots[k].from = kIn[k]; gMagenta.slots[k].to = 1; }
+    }
     if (!live) {
         if (gMood >= 0) {
             gCurve.clear();
@@ -3141,32 +3254,55 @@ static bool gFollow = false;
 static int gFollowLow = 1;              // what is listened for: 0 a voice (from 60 Hz) · 1 an instrument (from 200 Hz: harmonica, flute)
 // MRT3 on Google's own engine: what it plays (-2 as the drums switch says, -1 it decides, else 0..6),
 // how much it takes its style from what it hears, and how early its sound is let out (ms)
-static int gMrt3Role = -2;
+// -3 is the jam: AVA listens to what you play (bass, drums, or the rest) and has the model play
+// the parts you leave, so on the bed you and it are felt in different zones.
+static int gMrt3Role = -3;
+static int gJamYou = 0, gJamRole = -2;   // what you are heard playing (bass 1 · drums 2 · other 4), and the role that leaves it
 static float gMrt3Mirror = 0.0f, gMrt3Offset = 60.0f;
-static void pushMrt3Live() { gMagenta.mrt3Param(0, (float)gMrt3Role); gMagenta.mrt3Param(1, gMrt3Mirror); gMagenta.mrt3Param(2, gMrt3Offset); }
+static void pushMrt3Live() { gMagenta.mrt3Param(0, (float)(gMrt3Role == -3 ? gJamRole : gMrt3Role)); gMagenta.mrt3Param(1, gMrt3Mirror); gMagenta.mrt3Param(2, gMrt3Offset); }
 static float gFollowHold = 0.6f;        // a note stays held this long after it stops, so the model has time to hear it
 static int gFollowNote = -1; static float gFollowHz = 0, gFollowSure = 0;
 static long long gMirrorFrom = -1;      // a phrase is being listened to since this moment of the mic (-1 = not listening)
 static std::string gLiveMsg; static double gLiveMsgT = -100;
 static int gCreateRight = 0;            // the right card's page: 0 the five layers · 1 the sounds to play by hand · 2 live
 static void liveSay(const std::string& m) { gLiveMsg = m; gLiveMsgT = glfwGetTime(); }
+static int gPhraseBars = 4;             // repeat to renew: how long the held phrase is
+static std::string gPhraseMsg;          // what it is waiting for ("" = nothing)
+static bool gSupNoDrums = false;        // the drums sit out while somebody plays along
+#include "agent_band.h"
+#include "agent_band_glue.inc"
+#include "canvas_data.inc"
 static void saveLive() {
+    if (getenv("AVA_SHOT")) return;
     if (FILE* f = fopen(appSupportFile(gMagenta.mrt3() ? "live_mrt3.txt" : "live.txt").c_str(), "w")) {
         fprintf(f, "follow %d %d %g\nfeel %d\ncue %d %g %g\n", (int)gFollow, gFollowLow, gFollowHold, (int)gJam.micFeel.load(), gOut.cueChanL.load(), gJam.cueLevel.load(), gJam.dropSec.load());
+        const JamSupport& u = gJam.sup;
+        fprintf(f, "support %g %g %g %g %g %g %d\n", u.amount.load(), u.duckDb.load(), u.roomDb.load(), u.space.load(), u.answer.load(), u.backSec.load(), (int)gSupNoDrums);
+        fprintf(f, "renew %g %d\n", gJam.phrase.renew.load(), gPhraseBars);
+        bandSave(f);
         if (gMagenta.mrt3()) fprintf(f, "mrt3 %d %g %g\n", gMrt3Role, gMrt3Mirror, gMrt3Offset);
         fclose(f);
     }
 }
 static void loadLive() {
+    gJam.sup.amount.store(0.6f);        // it supports until told to lead
+    gBand.on = true; gBand.give = 0.35f;  // the instruments are a band until told otherwise (SUPPORT already turns the whole of it down for you)
     FILE* f = fopen(appSupportFile(gMagenta.mrt3() ? "live_mrt3.txt" : "live.txt").c_str(), "r");
     if (!f) return;
     char line[200];
     while (fgets(line, sizeof line, f)) {
         int a, b; float x, y;
+        if (bandLoad(line)) continue;
         if (sscanf(line, "follow %d %d %f", &a, &b, &x) == 3) { gFollow = a != 0; gFollowLow = b ? 1 : 0; gFollowHold = std::min(4.0f, std::max(0.1f, x)); }
+        else if (sscanf(line, "renew %f %d", &x, &a) == 2) { gPhraseBars = a == 2 || a == 8 ? a : 4; }
         else if (sscanf(line, "feel %d", &a) == 1) gJam.micFeel.store(a != 0);
         else if (sscanf(line, "cue %d %f %f", &a, &x, &y) == 3) { gOut.cueChanL.store(a < -1 || a > 14 ? -1 : a); gJam.cueLevel.store(std::min(2.0f, std::max(0.0f, x))); gJam.dropSec.store(std::min(30.0f, std::max(0.5f, y))); }
-        else if (sscanf(line, "mrt3 %d %f %f", &a, &x, &y) == 3) { gMrt3Role = a < -2 || a > 6 ? -2 : a; gMrt3Mirror = std::min(1.0f, std::max(0.0f, x)); gMrt3Offset = std::min(200.0f, std::max(0.0f, y)); }
+        else if (float u0, u1, u2, u3, u4, u5; sscanf(line, "support %f %f %f %f %f %f %d", &u0, &u1, &u2, &u3, &u4, &u5, &a) == 7) {
+            auto c = [](float v, float lo, float hi) { return std::min(hi, std::max(lo, v)); };
+            JamSupport& u = gJam.sup;
+            u.amount.store(c(u0, 0, 1)); u.duckDb.store(c(u1, 0, 24)); u.roomDb.store(c(u2, 0, 18)); u.space.store(c(u3, 0, 1)); u.answer.store(c(u4, 0, 1)); u.backSec.store(c(u5, 0.2f, 8)); gSupNoDrums = a != 0;
+        }
+        else if (sscanf(line, "mrt3 %d %f %f", &a, &x, &y) == 3) { gMrt3Role = a < -3 || a > 6 ? -3 : a; gMrt3Mirror = std::min(1.0f, std::max(0.0f, x)); gMrt3Offset = std::min(200.0f, std::max(0.0f, y)); }
     }
     fclose(f);
     pushMrt3Live();
@@ -3192,6 +3328,35 @@ static void liveTick(float dt) {
     static int cand = -1, sounding = -1; static float candT = 0, lostT = 0;
     const bool on = gFollow && gMicOn && gIn.running() && gMagenta.state() == MagentaSrc::Ready;
     gMagenta.guide.store(on && gMagenta.mrt3());
+    {   // SUPPORT: the quick part (level, the dip) is done in the audio; the slow part is asked of the model here.
+        // Some calm always, more of it while somebody plays.
+        const JamSupport& u = gJam.sup;
+        const float am = u.amount.load(), sp = am * u.space.load(), y = gMicOn ? u.you.load() : 0.0f;
+        gMagenta.spaceAll = -sp * (0.35f + 0.45f * y);
+        gMagenta.chaosCut = sp * (0.20f + 0.25f * y);
+        gMagenta.drumsRest = gSupNoDrums && am > 0.05f && y > 0.5f;
+        static float tSent = 1.0f; const float tw = 1.0f - gMagenta.chaosCut;
+        if (gMagenta.mrt3() && std::fabs(tw - tSent) > 0.02f) { tSent = tw; gMagenta.mrt3Param(3, tw); }
+    }
+    {   // repeat to renew: hold a phrase while the knob is under "always new"
+        static int startsSeen = 0, barsHeld = 4; static long long from = 0; static float tryT = 0, alignT = 0;
+        PhraseLoop& p = gJam.phrase;
+        p.level.store(std::min(1.0f, std::max(0.0f, gMagenta.journeyLevel.load())));
+        if (gMagenta.starts != startsSeen) { startsSeen = gMagenta.starts; from = gJam.capFrames(); p.stop(); }      // another piece: its own phrase
+        const bool want = p.renew.load() < 0.995f && gCreatePage == 2;      // only where its control is seen (Tools), and never kept from the last launch: it was a loop nobody could find
+        if (p.on() && (!want || barsHeld != gPhraseBars)) p.stop();
+        gPhraseMsg.clear();
+        if (want && !p.on() && gMagenta.playing()) {
+            const double have = (double)(gJam.capFrames() - from) / LiveJam::kSR;
+            gPhraseMsg = "listening for a phrase";
+            tryT += dt;
+            if (have >= 12.0 && tryT >= 1.0f && p.state.load() == 0) {      // twelve seconds: enough to find a beat in
+                tryT = 0;
+                if (gJam.holdPhrase(gPhraseBars, from).frames) { barsHeld = gPhraseBars; gPhraseMsg.clear(); }
+            }
+        } else tryT = 1.0f;
+        if (p.on() && (alignT += dt) > 0.25f) { alignT = 0; p.align(); }
+    }
     int n = -1;
     gFollowHz = 0; gFollowSure = 0;
     if (gMicOn && gIn.running()) {
@@ -3204,7 +3369,36 @@ static void liveTick(float dt) {
             while (n < 36) n += 12;
             while (n > 96) n -= 12;
         }
+        // the jam: which part you are playing, heard over a few seconds, and the model takes the others
+        if (gMagenta.mrt3() && gMrt3Role == -3) {
+            static float score[3] = {0, 0, 0}, held = 0;      // bass · drums · other
+            float hz2, sure2, rms2;
+            LiveJam::pitch(buf, 4096, hz2, sure2, rms2, 40.0f);
+            double lo = 0, all = 0; float lp = 0, pk = 0;
+            for (int i = 0; i < 4096; i++) { lp += (buf[i] - lp) * 0.0207f; lo += (double)lp * lp; all += (double)buf[i] * buf[i]; pk = std::max(pk, std::fabs(buf[i])); }   // under about 160 Hz
+            const bool heard = on && rms2 >= 0.006f;
+            int c = -1;
+            if (heard) {
+                const float low = all > 1e-9 ? (float)(lo / all) : 0, crest = pk / std::max(1e-5f, rms2);
+                if ((sure2 >= 0.75f && hz2 > 0 && hz2 < 170.0f) || low > 0.6f) c = 0;
+                else if (sure2 < 0.5f && crest > 4.0f) c = 1;
+                else c = 2;
+            }
+            const float k = std::min(1.0f, dt / (heard ? 2.5f : 8.0f));      // what you stopped playing is let go of slowly
+            for (int i = 0; i < 3; i++) score[i] += ((i == c ? 1.0f : 0.0f) - score[i]) * k;
+            int you = 0;
+            for (int i = 0; i < 3; i++) if (score[i] > ((gJamYou >> i) & 1 ? 0.15f : 0.35f)) you |= 1 << i;
+            held += dt;
+            if (you != gJamYou && held >= 4.0f) {             // a change of part is a change in the music: not more often than this
+                static const int kRoleOf[8] = {6, 0, 1, 3, 2, 4, 5, 6};
+                const int it = 7 & ~you;
+                gJamYou = you; held = 0;
+                gJamRole = !you ? -2 : it ? kRoleOf[it] : 2;   // you play everything: it adds colour on top
+                pushMrt3Live();
+            }
+        }
     }
+    if (gMrt3Role == -3 && gJamYou && !(gMicOn && gIn.running())) { gJamYou = 0; gJamRole = -2; pushMrt3Live(); }
     if (!on || gMagenta.mrt3()) n = -1;
     if (n == cand) candT += dt; else { cand = n; candT = 0; }
     if (n >= 0 && candT >= 0.045f) {            // the same note for 45 ms: it is being played
@@ -3248,17 +3442,47 @@ static void feelDir(int z, float* m) {
     const float th = (z + 0.5f) / NZONES * 3.1415927f, ph = gMagenta.feelTurn;
     m[0] = std::sin(th) * std::cos(ph); m[1] = std::cos(th); m[2] = std::sin(th) * std::sin(ph);
 }
-static void shTick(float dtIn, bool playing) {
+// The same nine bands for whatever the engine is being fed (Audio mode: the Mac's sound, the mic, a file),
+// read on the window's thread from the engine's last 21 ms. Used for the picture when the model is not playing.
+static float gLiveBand[SHL + 1] = {0}, gLiveHit[SHL + 1] = {0}, gLiveWide = 0;
+static void liveBandsTick(float dt) {
+    static const float kHz[SHL] = {60, 120, 250, 500, 1000, 2000, 4000, 8000};
+    static float kA[SHL] = {0}, lp[SHL] = {0}, env[SHL + 1] = {0}, slow[SHL + 1] = {0}, sideEnv = 0;
+    if (kA[0] == 0) for (int k = 0; k < SHL; k++) kA[k] = 1.0f - std::exp(-6.2831853f * kHz[k] / 48000.0f);
+    const int N = Engine::kVecLen, w0 = gEngine.vecW.load(std::memory_order_relaxed);
+    double e[SHL + 1] = {0}, es = 0, em = 0;
+    for (int i = 0; i < N; i++) {
+        const int q = (w0 + i) % N;
+        const float L = gEngine.vecL[q], R = gEngine.vecR[q], x = 0.5f * (L + R), sd = 0.5f * (L - R);
+        float prev = 0;
+        for (int k = 0; k < SHL; k++) { lp[k] += (x - lp[k]) * kA[k]; const float b = lp[k] - prev; prev = lp[k]; e[k] += (double)b * b; }
+        const float hi = x - prev; e[SHL] += (double)hi * hi;
+        es += (double)sd * sd; em += (double)x * x;
+    }
+    for (int k = 0; k <= SHL; k++) {
+        const float db = 10.0f * std::log10((float)(e[k] / N) + 1e-12f);
+        const float lv = gPlaying ? std::min(1.0f, std::max(0.0f, (db + 62.0f) / 44.0f)) : 0.0f;
+        env[k] += (lv - env[k]) * std::min(1.0f, dt / (lv > env[k] ? 0.015f : 0.22f));
+        slow[k] += (env[k] - slow[k]) * std::min(1.0f, dt / 0.18f);
+        gLiveBand[k] = env[k]; gLiveHit[k] = std::min(1.0f, std::max(0.0f, (env[k] - slow[k]) * 6.0f));
+    }
+    sideEnv += ((float)std::sqrt(es / (em + es + 1e-12)) - sideEnv) * std::min(1.0f, dt / 0.3f);
+    gLiveWide = gPlaying ? std::min(1.0f, sideEnv * 2.0f) : 0.0f;
+}
+static void shTick(float dtIn, bool model) {
+    const bool live = !model && gPlaying;      // no model music: the picture is of what the engine is fed
+    const bool playing = model || live;
+    if (live) liveBandsTick(std::min(0.1f, dtIn));
     if (shN[0][0] == 0) {
         double fact[2 * SHL + 2]; fact[0] = 1; for (int i = 1; i < 2 * SHL + 2; i++) fact[i] = fact[i - 1] * i;
         for (int l = 0; l <= SHL; l++) for (int mm = 0; mm <= l; mm++) shN[l][mm] = (float)(std::sqrt(fact[l - mm] / fact[l + mm]) * (mm ? 1.41421356 : 1.0));
     }
     const float dt = std::min(0.1f, dtIn), deg = std::min((float)SHL, std::max(0.0f, gMagenta.shDeg));
-    const float wide = playing ? gMagenta.side.load() : 0.0f;
+    const float wide = model ? gMagenta.side.load() : live ? gLiveWide : 0.0f;
     static const bool fake = getenv("AVA_SH_TEST") != nullptr;      // screenshots: stand-in levels, no model needed
     float tot = 0;
     for (int l = 0; l <= SHL; l++) {
-        float lv = playing ? gMagenta.band[l].load() : 0.0f, hit = playing ? gMagenta.bandHit[l].load() : 0.0f;
+        float lv = model ? gMagenta.band[l].load() : live ? gLiveBand[l] : 0.0f, hit = model ? gMagenta.bandHit[l].load() : live ? gLiveHit[l] : 0.0f;
         if (fake) { lv = 0.45f + 0.35f * std::sin(1.7f * l + 0.6f); hit = 0.5f + 0.5f * std::sin(2.3f * l); shE[l] = lv; shC[l] = hit; shPh[l][l / 2] = 0.7f * l; }
         shE[l] += (lv - shE[l]) * (1.0f - std::exp(-dt / 0.10f));
         shC[l] += (hit - shC[l]) * (1.0f - std::exp(-dt / (hit > shC[l] ? 0.05f : 0.35f)));
@@ -3278,12 +3502,144 @@ static void shTick(float dtIn, bool playing) {
     float f[NZONES], mean = 0, raw[NZONES], mx = 0;
     for (int z = 0; z < NZONES; z++) { float m[3]; feelDir(z, m); f[z] = shSum(m, -1); mean += f[z] / NZONES; }
     for (int z = 0; z < NZONES; z++) { raw[z] = std::max(0.10f, 1.0f + 1.3f * gMagenta.feelDepth * (f[z] - mean)); mx = std::max(mx, raw[z]); }
-    const bool on = gMagenta.feel && (playing || fake);
+    const bool on = gMagenta.feel && (model || fake);      // FEEL shapes the model's music only: Audio mode's sound is left as it is
     if (static int once = 0; on && fake && getenv("AVA_FEEL") && ++once == 30)
         fprintf(stderr, "[feel] turn %.0f deg depth %.2f · head %.2f heart %.2f belly %.2f butt %.2f feet %.2f\n", gMagenta.feelTurn * 57.29578f, gMagenta.feelDepth, raw[0] / mx, raw[1] / mx, raw[2] / mx, raw[3] / mx, raw[4] / mx);
     for (int z = 0; z < NZONES; z++) gFeelGain[z] += ((on ? raw[z] / mx : 1.0f) - gFeelGain[z]) * (1.0f - std::exp(-dt / 0.12f));
 }
+// The form of the sound as zone z of the body faces it: the same solid of spherical harmonics, seen from that
+// place on it. Where it swells towards the section the surface comes forward and is lit. (Audio mode's channels.)
+static void drawZoneForm(ImDrawList* dl, ImVec2 dc, int z, float level, bool on, float R0) {
+    float fw[3]; feelDir(z, fw);
+    const float ax[3] = {std::fabs(fw[1]) > 0.9f ? 1.0f : 0.0f, std::fabs(fw[1]) > 0.9f ? 0.0f : 1.0f, 0.0f};
+    float rt[3] = {ax[1] * fw[2] - ax[2] * fw[1], ax[2] * fw[0] - ax[0] * fw[2], ax[0] * fw[1] - ax[1] * fw[0]};
+    { const float n = std::sqrt(rt[0] * rt[0] + rt[1] * rt[1] + rt[2] * rt[2]); for (float& q : rt) q /= n; }
+    float up[3] = {fw[1] * rt[2] - fw[2] * rt[1], fw[2] * rt[0] - fw[0] * rt[2], fw[0] * rt[1] - fw[1] * rt[0]};
+    {   // the picture turns slowly, each section at its own pace, faster the louder it is
+        static float sp[NZONES] = {0, 1.3f, 2.6f, 3.9f, 5.2f};
+        sp[z] += std::min(0.05f, ImGui::GetIO().DeltaTime) * (0.22f + 0.05f * z + 0.9f * (on ? level : 0.0f));
+        const float cs = std::cos(sp[z]), sn = std::sin(sp[z]);
+        float r2[3], u2[3];
+        for (int i = 0; i < 3; i++) { r2[i] = cs * rt[i] + sn * up[i]; u2[i] = -sn * rt[i] + cs * up[i]; }
+        for (int i = 0; i < 3; i++) { rt[i] = r2[i]; up[i] = u2[i]; }
+    }
+    const int topL = (int)std::ceil(std::min((float)SHL, std::max(0.0f, gMagenta.shDeg)));
+    const float R = R0 * (0.82f + 0.18f * level) * (0.8f + 0.2f * std::min(1.0f, shE[0] * 1.6f)), dimA = on ? 1.0f : 0.25f;
+    enum { NA = 6, NB = 16 };
+    ImVec2 pt[NA + 1][NB]; float br[NA + 1][NB];
+    for (int ia = 0; ia <= NA; ia++)
+        for (int ib = 0; ib < NB; ib++) {
+            const float an = ia / (float)NA * 1.5707963f, bn = ib / (float)NB * 6.2831853f;
+            const float ca = std::cos(an), sa = std::sin(an), cb = std::cos(bn), sb = std::sin(bn);
+            const float d[3] = {ca * fw[0] + sa * (cb * rt[0] + sb * up[0]), ca * fw[1] + sa * (cb * rt[1] + sb * up[1]), ca * fw[2] + sa * (cb * rt[2] + sb * up[2])};
+            float f = 0;
+            for (int l = 1; l <= topL; l++) f += shSum(d, l) / (1.0f + 0.5f * l);
+            const float bump = std::tanh(f * (1.4f + 1.6f * level)), r = 0.72f + (0.22f + 0.10f * level) * bump;
+            pt[ia][ib] = ImVec2(dc.x + R * r * sa * cb, dc.y - R * r * sa * sb);
+            br[ia][ib] = (0.12f + 0.62f * ca * ca + 0.34f * bump) * (0.6f + 0.4f * level);
+        }
+    const ImDrawListFlags was = dl->Flags;
+    dl->Flags &= ~ImDrawListFlags_AntiAliasedFill;      // no seams between the faces
+    for (int ia = NA - 1; ia >= 0; ia--)                // rim first, the middle (nearest) last
+        for (int ib = 0; ib < NB; ib++) {
+            const int jb = (ib + 1) % NB;
+            const float t = std::min(1.0f, std::max(0.08f, 0.25f * (br[ia][ib] + br[ia][jb] + br[ia + 1][ib] + br[ia + 1][jb]))) * dimA;
+            dl->AddQuadFilled(pt[ia][ib], pt[ia][jb], pt[ia + 1][jb], pt[ia + 1][ib], IM_COL32((int)(34 + (120 - 34) * t), (int)(34 + (190 - 34) * t), (int)(38 + (255 - 38) * t), 255));
+        }
+    dl->Flags = was;
+}
+// The light at the centre of the octagon: a small solid of spherical harmonics in place of a ball. Silent, it turns
+// slowly through a few pure harmonics; with sound, each band of the music is one degree of it (shA, shPh). The lobes
+// that push outward are lit, the ones between them stay dark, and the whole lamp swells with the feet like the beads.
+static void harmonicBead(ImDrawList* dl, ImVec2 c, float r0, float sig, float lvl) {
+    enum { NT = 26, NP = 44, NV = (NT + 1) * NP };
+    static float dir[NV][3], bas[NV][SHL + 1][SHL + 1][2]; static bool made = false;
+    if (!made) {      // the harmonics on a fixed grid, worked out once: a frame is then only a weighted sum
+        made = true;
+        double fact[2 * SHL + 2]; fact[0] = 1; for (int i = 1; i < 2 * SHL + 2; i++) fact[i] = fact[i - 1] * i;
+        for (int i = 0; i <= NT; i++) for (int j = 0; j < NP; j++) {
+            const int v = i * NP + j; const float th = 3.14159265f * i / NT, ph = 6.2831853f * j / NP, x = std::cos(th), sx = std::sin(th);
+            dir[v][0] = sx * std::cos(ph); dir[v][1] = x; dir[v][2] = sx * std::sin(ph);
+            float pmm = 1;
+            for (int m = 0; m <= SHL; m++) {
+                if (m) pmm *= -(2 * m - 1) * sx;
+                float p0 = pmm, p1 = x * (2 * m + 1) * pmm;
+                for (int l = m; l <= SHL; l++) {
+                    float pl; if (l == m) pl = p0; else if (l == m + 1) pl = p1; else { pl = ((2 * l - 1) * x * p1 - (l + m - 1) * p0) / (l - m); p0 = p1; p1 = pl; }
+                    const float n = (float)(std::sqrt(fact[l - m] / fact[l + m]) * (m ? 1.41421356 : 1.0));
+                    bas[v][l][m][0] = n * pl * std::cos(m * ph); bas[v][l][m][1] = n * pl * std::sin(m * ph);
+                }
+            }
+        }
+    }
+    const float dt = std::min(0.05f, ImGui::GetIO().DeltaTime), on = std::min(1.0f, std::fabs(sig) * 1.3f);
+    static float turn = 0.6f, rest = 0, lit = 0, w[SHL + 1][SHL + 1][2] = {{{0}}};
+    turn = std::fmod(turn + dt * (0.35f + 0.9f * std::min(1.0f, lvl)), 6.2831853f); rest += dt / 9.0f; lit += (on - lit) * std::min(1.0f, dt * 14.0f);
+    float loud = 0; for (int l = 1; l <= SHL; l++) loud += shE[l]; loud = std::min(1.0f, loud * 0.9f);
+    float to[SHL + 1][SHL + 1][2] = {{{0}}};
+    {   // at rest: one pure harmonic melting into the next
+        static const int R[5][2] = {{3, 2}, {4, 4}, {5, 3}, {4, 2}, {6, 4}};
+        const int i = (int)rest % 5; float u = rest - std::floor(rest); u = std::min(1.0f, std::max(0.0f, (u - 0.55f) / 0.45f)); u = u * u * (3 - 2 * u);
+        to[R[i][0]][R[i][1]][0] += (1 - u) * (1 - loud); to[R[(i + 1) % 5][0]][R[(i + 1) % 5][1]][0] += u * (1 - loud);
+    }
+    if (loud > 0) for (int l = 1; l <= SHL; l++) for (int m = 0; m <= l; m++) { const float a = 1.6f * loud * shA[l][m]; to[l][m][0] += a * std::cos(shPh[l][m]); to[l][m][1] -= a * std::sin(shPh[l][m]); }
+    for (int l = 1; l <= SHL; l++) for (int m = 0; m <= l; m++) for (int q = 0; q < 2; q++) w[l][m][q] += (to[l][m][q] - w[l][m][q]) * std::min(1.0f, dt * 9.0f);
+    static float val[NV]; float big = 0.15f;
+    for (int v = 0; v < NV; v++) { float f = 0; for (int l = 1; l <= SHL; l++) for (int m = 0; m <= l; m++) f += w[l][m][0] * bas[v][l][m][0] + w[l][m][1] * bas[v][l][m][1]; val[v] = f; big = std::max(big, std::fabs(f)); }
+    // lamp glow, the rings that travel out with the level, the shadow it stands in: as the other beads
+    const float r = r0 * (1.0f + 0.30f * lit), t = (float)ImGui::GetTime();
+    shadedDisc(dl, ImVec2(c.x + r * 0.12f, c.y + r * 0.35f), r * 1.35f, ImVec2(c.x + r * 0.12f, c.y + r * 0.35f), IM_COL32(0, 0, 0, 130), IM_COL32(0, 0, 0, 0), 48);
+    // the bloom: light filling the octagon it stands in, wide and faint, then closer and brighter; it breathes at rest and swells with the sound
+    const float amt = std::min(1.0f, 0.42f + 0.10f * std::sin(t * 0.8f) + 0.35f * lit + 0.45f * std::min(1.0f, lvl)), wide = r0 * 4.9f;
+    for (int j = 0; j < 3; j++) shadedDisc(dl, c, wide * (1.04f - 0.16f * j), c, IM_COL32(4, 4, 8, 150), IM_COL32(4, 4, 8, 0), 72);      // first a dark well, so that there is something for the light to fill
+    for (int j = 0; j < 4; j++) { static const float rr[4] = {0.96f, 0.70f, 0.46f, 0.30f}, aa[4] = {0.24f, 0.32f, 0.42f, 0.55f}; shadedDisc(dl, c, wide * rr[j] * (0.86f + 0.14f * amt), c, LB(aa[j] * amt), LB(0.0f), 72); }
+    if (lvl > 0.04f) for (int j = 0; j < 3; j++) { const float ph = std::fmod(t * (0.9f + 0.6f * lvl) + j / 3.0f, 1.0f); dl->AddCircle(c, r0 * (1.0f + ph * (1.1f + 1.8f * lvl)), LB((1 - ph) * (1 - ph) * 0.35f * std::min(1.0f, lvl * 1.5f)), 64, std::max(0.8f, 1.6f * (1 - ph))); }
+    // the solid: turned, tilted towards you, lit from the upper left
+    static float P[NV][3], Nz[NV]; static ImU32 col[NV];
+    float zc[5][3], zl[5]; for (int z = 0; z < NZONES; z++) { const int row = zoneRow(z); const float* t3 = zoneTone(row); for (int q = 0; q < 3; q++) zc[row][q] = 0.18f + 0.82f * t3[q]; zl[row] = lampTest ? 0.5f + 0.4f * std::sin(row * 2.1f) : std::min(1.0f, gEngine.meter[2 + z].load()); }
+    const float ct = std::cos(turn), st = std::sin(turn), cx = std::cos(0.62f), sx = std::sin(0.62f);
+    for (int v = 0; v < NV; v++) {
+        const float q = r * (0.30f + 0.78f * std::pow(std::fabs(val[v]) / big, 0.8f)), x = dir[v][0] * ct + dir[v][2] * st, z = -dir[v][0] * st + dir[v][2] * ct, y = dir[v][1];
+        P[v][0] = q * x; P[v][1] = q * (y * cx - z * sx); P[v][2] = q * (y * sx + z * cx);
+    }
+    for (int i = 0; i <= NT; i++) for (int j = 0; j < NP; j++) {
+        const int v = i * NP + j, a = std::min((int)NT, i + 1) * NP + j, b = std::max(0, i - 1) * NP + j, e = i * NP + (j + 1) % NP, f = i * NP + (j + NP - 1) % NP;
+        const float ux = P[a][0] - P[b][0], uy = P[a][1] - P[b][1], uz = P[a][2] - P[b][2], vx = P[e][0] - P[f][0], vy = P[e][1] - P[f][1], vz = P[e][2] - P[f][2];
+        float nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx; float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (len < 1e-5f || i == 0 || i == NT) { nx = P[v][0]; ny = P[v][1]; nz = P[v][2]; len = std::sqrt(nx * nx + ny * ny + nz * nz) + 1e-6f; }
+        if (nx * P[v][0] + ny * P[v][1] + nz * P[v][2] < 0) len = -len;
+        nx /= len; ny /= len; nz /= len; Nz[v] = nz;
+        const float dif = std::max(0.0f, -0.48f * nx + 0.55f * ny + 0.68f * nz), hv = std::max(0.0f, -0.262f * nx + 0.300f * ny + 0.917f * nz), sp = std::pow(hv, 26.0f), rim = std::pow(1 - std::max(0.0f, nz), 3.0f);
+        const float lobe = std::fabs(val[v]) / big, up = val[v] > 0 ? 1.0f : 0.80f;
+        // the five colours of the canvas, head at the top of the form to feet at the bottom; a loud zone lights its own part
+        const float at = std::min(3.999f, std::max(0.0f, 2.0f - 2.6f * dir[v][1])); const int za = std::min(3, (int)at); const float zf = at - za;
+        const float glow = std::min(1.0f, 0.25f * lit + 1.4f * (zl[za] * (1 - zf) + zl[za + 1] * zf));
+        const float g = std::min(1.0f, (0.46f + 0.95f * dif) * (0.55f + 0.45f * lobe) * up + 0.55f * glow * lobe + 0.20f * rim);
+        float o[3]; for (int q = 0; q < 3; q++) { const float tone = gLampMono ? 1.0f : zc[za][q] * (1 - zf) + zc[za + 1][q] * zf; o[q] = std::min(1.0f, tone * g + 0.70f * sp + 0.18f * glow * lobe); }
+        if (gLampMono) { float k = std::min(1.0f, std::max(0.0f, (0.75f * dif + 0.35f * lobe + 0.15f * glow - 0.38f) / 0.72f)); k = k * k * (3 - 2 * k); o[0] = o[1] = o[2] = std::min(1.0f, 0.03f + 0.90f * k + 0.60f * sp + 0.10f * rim); }      // black and white: the folds go to black
+        col[v] = IM_COL32((int)(255 * o[0]), (int)(255 * o[1]), (int)(255 * o[2]), 255);
+    }
+    // far faces first
+    struct Face { float z; int v[4]; }; static std::vector<Face> face; face.clear();
+    for (int i = 0; i < NT; i++) for (int j = 0; j < NP; j++) { Face F; F.v[0] = i * NP + j; F.v[1] = i * NP + (j + 1) % NP; F.v[2] = F.v[1] + NP; F.v[3] = F.v[0] + NP; F.z = P[F.v[0]][2] + P[F.v[1]][2] + P[F.v[2]][2] + P[F.v[3]][2]; face.push_back(F); }
+    std::sort(face.begin(), face.end(), [](const Face& a, const Face& b) { return a.z < b.z; });
+    const ImVec2 uv = dl->_Data->TexUvWhitePixel;
+    // its volume: the same form again and again, larger and thinner, each shell brightest where it faces you and gone at its edge
+    enum { SH = 18 }; static ImU32 sc[NV];
+    for (int h = SH; h >= 1; h--) {
+        const float u = h / (float)SH, k = 1 + 2.1f * u * (0.75f + 0.25f * amt), al = 0.175f * amt * (1 - u) * (1 - 0.4f * u); int nf = 0; for (const Face& F : face) nf += F.z > 0;
+        for (int v = 0; v < NV; v++) { const float w2 = std::max(0.0f, Nz[v]); sc[v] = LB(al * w2 * w2 * (3 - 2 * w2)); }
+        dl->PrimReserve(nf * 6, NV); const unsigned b0 = dl->_VtxCurrentIdx; for (int v = 0; v < NV; v++) dl->PrimWriteVtx(ImVec2(c.x + P[v][0] * k, c.y - P[v][1] * k), uv, sc[v]);
+        for (const Face& F : face) if (F.z > 0) for (int q : {0, 1, 2, 0, 2, 3}) dl->PrimWriteIdx((ImDrawIdx)(b0 + F.v[q]));
+    }
+    dl->PrimReserve((int)face.size() * 6, NV);
+    const unsigned base = dl->_VtxCurrentIdx;
+    for (int v = 0; v < NV; v++) dl->PrimWriteVtx(ImVec2(c.x + P[v][0], c.y - P[v][1]), uv, col[v]);
+    for (const Face& F : face) for (int q : {0, 1, 2, 0, 2, 3}) dl->PrimWriteIdx((ImDrawIdx)(base + F.v[q]));
+    shadedDisc(dl, ImVec2(c.x - r * 0.15f, c.y - r * 0.25f), r * 1.5f, ImVec2(c.x - r * 0.15f, c.y - r * 0.25f), LB(0.16f * amt), LB(0.0f), 48);      // and a little of the light spills over the front
+}
 // every frame: glides, and the octagon's held pads become held notes
+static std::atomic<bool> gPulling{false};
 static void magentaTick(float dt) {
     // AVA_MAGENTA_TURN=<degrees a second>: instruments placed off-centre and the sound
     // space turning, for a screenshot or to see what moving styles costs while it
@@ -3298,8 +3654,9 @@ static void magentaTick(float dt) {
         }
     }
     gMagenta.tick(dt);
-    shTick(dt, gMagenta.playing());
+    shTick(dt, gMagenta.playing()); channelsTick();
     liveTick(dt);
+    bandTick(dt);
     if (!gMagenta.mrt3()) spotifyLearnTick();
     // AVA_MAGENTA_AUTOPLAY=1: load and play on launch, and report for the first
     // half minute (a check that the model reaches the bed, without touching the UI)
@@ -3308,11 +3665,23 @@ static void magentaTick(float dt) {
         static int stage = 0; static double t0 = 0, tLog = 0;
         const double tn = glfwGetTime();
         if (stage == 0) {
-            gMagenta.power(true); stage = 1; fprintf(stderr, "[magenta] loading\n");
+            if (getenv("AVA_CREATE_INTENT") && tn < 2.0) return; if (!gMagenta.nature.on.load()) gMagenta.power(true); stage = 1; fprintf(stderr, "[magenta] loading\n");
         }
         else if (stage == 1 && gMagenta.state() == MagentaSrc::Ready && gMagenta.enc != 1) {
-            if (!gPlaying) startAudio();
+            if (const char* pull = getenv("AVA_PULL")) {      // a silent test: what the speakers would get, taken at real speed and written to a file (AVA_PULL=<file.f32>, AVA_PULL_SEC)
+                const float sec = getenv("AVA_PULL_SEC") ? (float)atof(getenv("AVA_PULL_SEC")) : 30.0f; gPulling.store(true); gPiecePlaying = true;
+                gMagenta.noSave = true; if (const char* e = getenv("AVA_STY")) { int a, x, y; if (sscanf(e, "%d,%d,%d", &a, &x, &y) == 3) for (auto& sl : gMagenta.slots) { sl.sty[a][0] = x; sl.sty[a][1] = y; } } if (const char* e = getenv("AVA_POS")) { float q[3] = {0, 0, 0}; sscanf(e, "%f,%f,%f", q, q + 1, q + 2); for (auto& sl : gMagenta.slots) for (int a = 0; a < 3; a++) sl.pos[a] = q[a]; }      // tests: every instrument put at one place of the grid
+                std::thread([pull, sec] {
+                    std::vector<float> L(480), R(480), out; const auto t = std::chrono::steady_clock::now();
+                    for (int i = 0; i < (int)(sec * 100); i++) { std::this_thread::sleep_until(t + std::chrono::milliseconds(10 * i)); if (!gMagenta.readCb(&gMagenta, L.data(), R.data(), 480)) { std::fill(L.begin(), L.end(), 0.0f); std::fill(R.begin(), R.end(), 0.0f); } else { float cl[480], cr[480]; gJam.process(L.data(), R.data(), 480, cl, cr); } for (int k = 0; k < 480; k++) { out.push_back(L[k]); out.push_back(R[k]); } }
+                    if (FILE* f = fopen(pull, "wb")) { fwrite(out.data(), sizeof(float), out.size(), f); fclose(f); }
+                    gPulling.store(false);
+                }).detach();
+            } else if (!gPlaying) startAudio();
             gMagenta.play(); stage = 2; t0 = tLog = tn;
+        }
+        if (static bool moved = false; stage == 2 && !moved && getenv("AVA_POS_AT") && tn - t0 > 11) {      // tests: eleven seconds in, one instrument is dragged across the grid ("slot,x,y,z")
+            moved = true; int k = 0; float q[3] = {0, 0, 0}; sscanf(getenv("AVA_POS_AT"), "%d,%f,%f,%f", &k, q, q + 1, q + 2); for (int a = 0; a < 3; a++) gMagenta.slots[std::min(4, std::max(0, k))].pos[a] = q[a]; fprintf(stderr, "[grid] moved at %.2f\n", tn - t0);
             fprintf(stderr, "[magenta] playing\n");
         } else if (stage == 1 && gMagenta.state() == MagentaSrc::Failed) { fprintf(stderr, "[magenta] failed: %s\n", gMagenta.status().c_str()); stage = 3; }
         else if (stage == 2 && tn - tLog > 3.0) {
@@ -3349,9 +3718,16 @@ static void magentaTick(float dt) {
         if (at != gPieceAt && gPiecePlaying) gPieceAt = at;
     }
     // the journey's curve leans every instrument: up the curve is more intense
-    gMagenta.lean[0] = (curveAt((float)(gPieceT / std::max(1.0, pieceLen()))) - 0.5f) * 0.9f;
+    gMagenta.pieceAt = (float)(gPieceT / std::max(1.0, pieceLen()));
+    gMagenta.pieceFade = (float)std::min(0.08, 12.0 / std::max(60.0, pieceLen()));      // an entrance takes about twelve seconds
+    gMagenta.pieceSec = std::max(60.0, pieceLen()); {      // a song in Spotify and a piece: they play together. The song has the form and the key; you say who plays on it
+        static double seen = -9, keyAt = -9; const SpotifyState& sp = spotifyGet(); if (sp.running && sp.player == 1 && gTap.running()) seen = glfwGetTime(); gJamSong = gPiecePlaying && glfwGetTime() - seen < 1.5; gOut.songUnder.store(gJamSong);
+        if (!gJamSong) { gMagenta.songKey = -1; if (seen > 0 && glfwGetTime() - seen < 1.5) keyAt = -9; } else if (glfwGetTime() - keyAt > 20) { keyAt = glfwGetTime(); gMagenta.songKey = gEngine.analyzer.out.keyIndex.load(); gMagenta.songMode = gEngine.analyzer.out.keyMinor.load() ? 1 : 0; }
+    }
+    gMagenta.looping = gPiecePlaying && !gBand.on && !gJamSong; gMagenta.looperTick(); { static const bool say = getenv("AVA_PULL"); static int was = -1; if (say && gMagenta.looping) { const Looper::At c = Looper::at(gPieceT, gMagenta.pieceSec); if (c.i != was) { was = c.i; fprintf(stderr, "[loop] %.1f %s", gPieceT, Looper::name(c.kind)); for (int k = 0; k < 5; k++) fprintf(stderr, " %.2f", gMagenta.heard(k, (float)((gPieceT + c.sec * 0.6) / gMagenta.pieceSec))); fprintf(stderr, " new=%s\n", gMagenta.newName); } } }      // it moves in chapters, unless the instruments already take turns
+    gMagenta.lean[0] = (curveHeard(gMagenta.pieceAt) - 0.5f) * 0.9f;
     // and the curve is loudness too: its top is full, its very bottom is near silence
-    gMagenta.journeyLevel.store(journeyGain(curveAt((float)(gPieceT / std::max(1.0, pieceLen())))));
+    gMagenta.journeyLevel.store(journeyGain(curveHeard(gMagenta.pieceAt)) * gBand.level * (gMagenta.looping && !gMagenta.nature.on.load() ? Looper::lift(gPieceT, gMagenta.pieceSec) : 1.0f));
     // an instrument set to TOUCH sounds while a pad of the bed or a key is held
     {
         bool held = gMagenta.heldNotes() > 0;
@@ -3392,6 +3768,7 @@ static void processMidi(double now, float dt) {
     }
 
     for (const MidiEvent& e : gMidi.poll()) {
+        if (omMidi(e, gMode == 3 && !gMini)) continue;      // on its page the keyboard plays OmniSynth
         if (magMidi(e)) continue;      // Magenta's faders, scenes and keys come first while it is on
         if (e.type == 0x90) {
             int n = e.a;
@@ -3546,7 +3923,7 @@ static void processMidi(double now, float dt) {
         }
 
     // debounced persistence of tuning + CC maps
-    if (gTunerDirtyT > 0 && now - gTunerDirtyT > 1.0) {
+    if (gTunerDirtyT > 0 && !getenv("AVA_PULL") && now - gTunerDirtyT > 1.0) {
         gTunerDirtyT = 0;
         saveTunerState();
     }
@@ -3776,23 +4153,36 @@ static void drawTunerBody(int part = 0) {
     const float cxm = x0 + w / 2;                     // everything hangs off this centre line
 
     if (part == 2) {
-        // ── the readouts, one row per ring: number and name, the pitch, what
-        //    it feels like, the note in words, and its DRONE ──
+        // ── the output, then one row a ring, head to feet: name and number, the pitch, what it feels like, the note, and Hold ──
+        {
+            static const char* nm[5] = {"Synth", "Stereo", "Mono", "Stereo", "Spatial"};
+            static const char* tip[5] = {"AVA's own tones, from what the music is doing", "each ring follows one layer of the song", "the song's own low end, the same on every ring", "", "side from the stereo image, height from the layer: voice at the head, sub in the feet"};
+            artHead("Output"); const int* order; const int n = engineModesOnOffer(&order); const ImVec2 p = ImGui::GetCursorScreenPos(); const float g = 8, cw = (w - g * (n - 1)) / n;
+            for (int i = 0; i < n; i++) { char id[16]; snprintf(id, sizeof id, "##tm%d", i); const int m = order[n - 1 - i]; const float xa = std::round(p.x + i * (cw + g)), xb = std::round(p.x + i * (cw + g) + cw); if (artPill(id, nm[m], ImVec2(xa, p.y), ImVec2(xb - xa, 34), gEngine.params.engineMode.load() == m)) gEngine.params.engineMode.store(m); if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip[m]); }
+            ImGui::SetCursorScreenPos(p); ImGui::Dummy(ImVec2(w, 34 + 10));
+            {
+        const int em = gEngine.params.engineMode.load();
+        if (em == 1 || em == 4) { float v = gEngine.params.lift.load(); char b[12]; snprintf(b, sizeof b, "%.0f", v * 100); if (artSlide("Lift", b, &v)) gEngine.params.lift.store(v); if (ImGui::IsItemHovered()) ImGui::SetTooltip("quiet sustained instruments come up to be felt; loud passages are left alone"); }
+        else if (em == 0) { const ImVec2 p = ImGui::GetCursorScreenPos(); const bool e = gEngine.params.entrainment.load() != 0; if (artPill("##ent", "Entrainment", p, ImVec2(112, 32), e)) gEngine.params.entrainment.store(e ? 0 : 1); ImGui::SetCursorScreenPos(p); ImGui::Dummy(ImVec2(w, 34)); }
+        else ImGui::Dummy(ImVec2(w, 34));
+            }
+            ImGui::Dummy(ImVec2(w, 4)); artHead("Rings", "Hold keeps a ring on its note");
+        }
         const ImVec2 r0 = ImGui::GetCursorScreenPos();
-        const float gap = 8, rowH = std::max(76.0f, std::min(96.0f, (ImGui::GetContentRegionAvail().y - 28 - 4 * gap) / NZONES));
+        const float gap = 0, rowH = std::max(76.0f, std::min(100.0f, (ImGui::GetContentRegionAvail().y - 28) / NZONES));
         const int hotZ = gTuneDrag >= 0 ? gTuneDrag : gTuneHotPrev;
         int rowHot = -1;
         for (int i = 0; i < NZONES; i++) {
-            const int z = kTuneOrder[i];
+            const int z = kTuneOrder[NZONES - 1 - i];
             const ImVec2 a(r0.x, r0.y + i * (rowH + gap)), b(r0.x + w, a.y + rowH);
             if (ImGui::IsMouseHoveringRect(a, b)) rowHot = z;
-            dl->AddRectFilled(a, b, W(hotZ == z ? 0.06f : 0.035f), 12);
-            const float xa = a.x + 16, xb = a.x + 122, my = a.y + rowH / 2;
+            if (i) dl->AddLine(a, ImVec2(b.x, a.y), W(0.06f), 1.0f);
+            const float xa = a.x, xb = a.x + 112, my = a.y + rowH / 2;
             char buf[48];
             const bool hzFlash = now - gCcFlashT[z][0] < 0.15, lvFlash = now - gCcFlashT[z][1] < 0.15;
             if (gFontSmall) ImGui::PushFont(gFontSmall);
-            snprintf(buf, sizeof(buf), "%d  %s", i + 1, kZoneNames[z]);
-            dl->AddText(ImVec2(xa, my - 22), W(0.38f), buf);
+            snprintf(buf, sizeof(buf), "%s  %d", kArtZone[z], NZONES - i);
+            dl->AddText(ImVec2(xa, my - 22), hotZ == z ? artBlue() : W(0.62f), buf);      // the ring that is lit in the picture
             if (gFontSmall) ImGui::PopFont();
             snprintf(buf, sizeof(buf), "%.2f", gTuneHz[z]);
             const ImVec2 hs = ImGui::CalcTextSize(buf);
@@ -3802,7 +4192,7 @@ static void drawTunerBody(int part = 0) {
             dl->PushClipRect(ImVec2(xb, a.y), ImVec2(b.x - 86, b.y), true);
             dl->AddText(ImVec2(xb, my - 22), W(0.62f), hzFeel(gTuneHz[z]));
             hzToNoteWords(gTuneHz[z], buf, sizeof(buf));
-            dl->AddText(ImVec2(xb, my - 6), W(0.32f), buf);
+            dl->AddText(ImVec2(xb, my - 4), W(0.45f), buf);
             int ccHz = -1, ccLv = -1;
             for (auto& m : gCcMaps)
                 if (m.zone == z) (m.target == 0 ? ccHz : ccLv) = m.cc;
@@ -3827,26 +4217,28 @@ static void drawTunerBody(int part = 0) {
                 if (armLv) ImGui::PopStyleColor();
             }
             if (gFontSmall) ImGui::PopFont();
-            const float bw = ImGui::CalcTextSize("DRONE").x + ImGui::GetStyle().FramePadding.x * 2;
-            ImGui::SetCursorScreenPos(ImVec2(b.x - 14 - bw, my - ImGui::GetFrameHeight() / 2));
-            const bool litD = gTuneDrone[z];
-            if (litD) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1, 1, 1, 0.28f));
-            if (ImGui::Button("DRONE")) setDrone(z, !gTuneDrone[z]);
+            if (artPill("##hold", "Hold", ImVec2(b.x - 64, my - 16), ImVec2(64, 32), gTuneDrone[z])) setDrone(z, !gTuneDrone[z]);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("hold this ring on its note until you let go");
-            if (litD) ImGui::PopStyleColor();
             ImGui::PopID();
         }
         gTuneRowHot = rowHot;
         ImGui::SetCursorScreenPos(ImVec2(r0.x, r0.y + NZONES * (rowH + gap) + 4));
         if (gFontSmall) ImGui::PushFont(gFontSmall);
-        ImGui::TextColored(ImVec4(1, 1, 1, 0.35f), "right-click an orb holds it  ·  esc lets go");
+        ImGui::TextColored(ImVec4(1, 1, 1, 0.35f), "right-click a number holds it too  ·  esc lets go of all");
         if (gFontSmall) ImGui::PopFont();
         return;
     }
 
+    if (part == 1) {
+        artHead("Tune", "drag a number along the line");
+        const int em = gEngine.params.engineMode.load();
+        if (em == 1 || em == 4) { float v = gEngine.params.lift.load(); char b[12]; snprintf(b, sizeof b, "%.0f", v * 100); if (artSlide("Lift", b, &v)) gEngine.params.lift.store(v); if (ImGui::IsItemHovered()) ImGui::SetTooltip("quiet sustained instruments come up to be felt; loud passages are left alone"); }
+        else if (em == 0) { const ImVec2 p = ImGui::GetCursorScreenPos(); const bool e = gEngine.params.entrainment.load() != 0; if (artPill("##ent", "Entrainment", p, ImVec2(112, 32), e)) gEngine.params.entrainment.store(e ? 0 : 1); ImGui::SetCursorScreenPos(p); ImGui::Dummy(ImVec2(w, 34)); }
+        else ImGui::Dummy(ImVec2(w, 34));
+    }
     // ── the engine, centred: SPATIAL · SYNTH · STEREO · MONO,
     //    and the one or two settings each mode has ──
-    {
+    if (part != 1 || gEngine.params.engineMode.load() == 3) {
         static const char* tips[5] = {
             "SYNTH: AVA's own tones from the music's analysis, every ring a mix of one root",
             "STEREO: each ring follows one layer of the song - sub, bass line, drums, voice, air",
@@ -3918,7 +4310,7 @@ static void drawTunerBody(int part = 0) {
     // ── the body, top and centre: the octagon, each ring numbered like its
     //    orb, lit as it moves, with a hairline dial of ticks around it ──
     ImVec2 top = ImGui::GetCursorScreenPos();
-    const float oR = 104.0f;
+    const float oR = part == 1 ? std::max(90.0f, std::min((w - 4) / 2.32f, (ImGui::GetContentRegionAvail().y - 190) / 2.16f)) : 104.0f;      // as large as the card allows
     ImVec2 oc(cxm, top.y + 14 + oR);
     const int ringZone[4] = {ROOT, BELLY, HEART, HEAD};
     // each zone's outer edge, centre outwards. On the circle bed the first three
@@ -4005,7 +4397,7 @@ static void drawTunerBody(int part = 0) {
             for (int k = 0; k < 8; k++) pts[k] = vert(bounds[0], k);
             dl->AddConvexPolyFilled(pts, 8, W(0.25f + 0.6f * lvl + (gTuneDrone[FEET] ? 0.15f : 0.0f) + (hotZ == FEET ? 0.14f : 0.0f)));
             ImVec2 ts = ImGui::CalcTextSize("1");
-            dl->AddText(ImVec2(oc.x - ts.x / 2, oc.y - ts.y / 2), IM_COL32(0, 0, 0, 220), "1");
+            dl->AddText(ImVec2(oc.x - ts.x / 2, oc.y - ts.y / 2), lvl > 0.35f ? IM_COL32(0, 0, 0, 220) : W(0.85f), "1");
         }
         if (gFontSmall) ImGui::PopFont();
     }
@@ -4187,12 +4579,7 @@ static void drawTunerBody(int part = 0) {
     if (part == 1) {
         // the readouts are in the other card: its hovered row lights this ring
         gTuneHotPrev = hotNow >= 0 ? hotNow : gTuneRowHot;
-        ImGui::SetCursorScreenPos(ImVec2(x0, o.y + canvasH + 8));
-        if (gFontSmall) ImGui::PushFont(gFontSmall);
-        const char* hint = "drag an orb to tune";
-        dl->AddText(ImVec2(cxm - ImGui::CalcTextSize(hint).x / 2, ImGui::GetCursorScreenPos().y), W(0.35f), hint);
-        if (gFontSmall) ImGui::PopFont();
-        ImGui::Dummy(ImVec2(0, 24));
+        ImGui::SetCursorScreenPos(ImVec2(x0, o.y + canvasH)); ImGui::Dummy(ImVec2(0, 4));
         return;
     }
     // ── readouts, centred: five columns, each centred on its own axis ──
@@ -4572,7 +4959,6 @@ static void drawShaderPreview(ImDrawList* dl, ImVec2 p0, float w) {
 }
 
 static int gVisualTab = 0;   // Visual: 0 Shaders · 1 Display
-static bool gMini = false;   // floating always-on-top octagon
 static int gMiniRestore[4] = {0, 0, 0, 0};
 // The mini window is the same window, undecorated, floating over everything
 // else, shrunk to the octagon: keep it in sight over Spotify / Ableton / the
@@ -5215,7 +5601,7 @@ static void drawWaveBody(float w, bool audio = false, int part = 0) {
     if (part != 2 && part != 4) {
         // the same card as the Audio tab's MASTER: same size, same place, the
         // title inside its top-left, content under a 40 px header
-        float hh = gVecBig ? std::min(w * 0.6f, 330.0f) : part == 3 ? 132.0f : 172.0f, top = y + 6;
+        float hh = gVecBig ? std::min(w * 0.6f, 330.0f) : part == 3 ? 118.0f : 172.0f, top = y + 6;
         const float cy0 = top + 36, cy1 = top + hh - 8;      // content band
         const float vs = cy1 - cy0;                          // the XY square, over the start of the wave
         float wx0 = o.x;
@@ -5323,10 +5709,10 @@ static void drawWaveBody(float w, bool audio = false, int part = 0) {
         // they're a full 150 and the page scrolls down to the engine grid
         float roomH = ImGui::GetWindowPos().y + ImGui::GetWindowSize().y - top - 16;
         // in its own side card the five fit the card's height, so none hides below the fold
-        const float lane = audio ? (part == 2 || part == 3 ? std::max(part == 3 ? 78.0f : 84.0f, std::min(108.0f, std::floor((roomH + 8 - 4 * laneGap) / NZONES))) : 108.0f)
+        const float lane = audio ? (part == 2 || part == 3 ? std::max(part == 3 ? 79.0f : 90.0f, std::min(116.0f, std::floor((roomH + 8 - 4 * laneGap) / NZONES))) : 108.0f)
                                  : std::max(44.0f, std::min(110.0f, (roomH - 4 * laneGap) / NZONES));
-        const float volH = audio ? 36.0f : 0.0f;              // the volume strip under the wave: tall enough for a finger
-        const float hdr = audio ? 26.0f : 0.0f;               // Audio page: the name sits in its own row above the wave
+        const float volH = audio ? 29.0f : 0.0f;              // the volume strip under the wave: tall enough for a finger
+        const float hdr = audio ? 34.0f : 0.0f;               // Audio page: the name sits in its own row above the wave
         const float lx = audio ? o.x + 10 : o.x + 68;         // ...so the wave runs the full width (fits a narrow window)
         const float lw_ = o.x + w - 8 - lx;
         const float fxH = audio ? 30.0f : 0.0f;              // the layer-effects row, when a lane is opened
@@ -5376,7 +5762,7 @@ static void drawWaveBody(float w, bool audio = false, int part = 0) {
                 ImGui::PopStyleVar(3);
                 char vt[8]; snprintf(vt, sizeof vt, "%.0f", v * 100);
                 ImVec2 vts = ImGui::CalcTextSize(vt);
-                dl->AddText(ImVec2(o.x + w - 12 - vts.x, ly + 7), W(0.55f), vt);
+                dl->AddText(ImVec2(o.x + w - 12 - vts.x, ly + hdr / 2 - vts.y / 2 + 1), W(0.55f), vt);
                 {   // ease: the layer's level over the last ~13 s
                     const int E = Engine::kEaseLen;
                     int ew = gEngine.easeW.load(std::memory_order_relaxed);
@@ -5447,7 +5833,7 @@ static void drawWaveBody(float w, bool audio = false, int part = 0) {
                 // the volume as a number, right of the header row
                 char vt[8]; snprintf(vt, sizeof vt, "%.0f", v * 100);
                 ImVec2 vts = ImGui::CalcTextSize(vt);
-                dl->AddText(ImVec2(o.x + w - 12 - vts.x, ly + 7), W(0.55f), vt);
+                dl->AddText(ImVec2(o.x + w - 12 - vts.x, ly + hdr / 2 - vts.y / 2 + 1), W(0.55f), vt);
                 if (gFontSmall) ImGui::PopFont();
             }
             // ease: the zone's level over the last ~13 s, a slow blue line under
@@ -5486,10 +5872,18 @@ static void drawWaveBody(float w, bool audio = false, int part = 0) {
             char hz[16]; snprintf(hz, sizeof hz, "%.0f Hz", gEngine.zoneHz[z].load());
             const ImVec2 nsz = ImGui::CalcTextSize(kZoneNames[z]);
             // Audio page: name then pitch on one line above the wave. Elsewhere: stacked in the left gutter.
-            const ImVec2 npos = audio ? ImVec2(o.x + 14, ly + 7) : ImVec2(o.x + 12, mid - 13);
+            const ImVec2 npos = audio ? ImVec2(o.x + 56, ly + hdr / 2 - nsz.y / 2 + 1) : ImVec2(o.x + 12, mid - 13);      // Audio page: the form sits before the name
             dl->AddText(npos, W(0.80f), kZoneNames[z]);
             dl->AddText(audio ? ImVec2(npos.x + nsz.x + (layerFxActive(z) ? 22 : 10), npos.y) : ImVec2(o.x + 12, mid + 1), W(0.30f), hz);
             if (audio) {
+                // the spherical harmonics of what is playing, as this channel gets them: the form seen from this
+                // part of the body, before its name
+                const bool zon = true;
+                const float zlv = std::min(1.0f, gEngine.meter[2 + z].load());
+                const float fxR = o.x + 29;
+                drawZoneForm(dl, ImVec2(fxR, ly + hdr / 2 + 2), z, zlv, zon, 18.0f);
+                if (ImGui::IsMouseHoveringRect(ImVec2(fxR - 18, ly), ImVec2(fxR + 18, ly + hdr)) && !ImGui::IsAnyItemActive())
+                    ImGui::SetTooltip("the form of the sound as %s faces it: a sum of spherical harmonics,\none degree for each band of what is playing. Where it swells\ntowards this part of the body the surface comes forward.", kZoneNames[z]);
                 // the name opens the layer's effects row; a blue dot marks a
                 // layer that has been singled out (any effect off its default)
                 if (layerFxActive(z)) dl->AddCircleFilled(ImVec2(npos.x + nsz.x + 9, npos.y + nsz.y * 0.5f), 2.5f, LB(0.85f));
@@ -5578,13 +5972,11 @@ static void drawWaveBody(float w, bool audio = false, int part = 0) {
 
 // ── shader thumbnails: every shader rendered once to a small still, kept on
 // disk (Application Support/AVA OS/thumbs/<id>.rgb) so the gallery is
-// instant from the second launch on. Cooking happens one shader per frame
-// while the gallery is open; the shader you had loaded comes back after. ──
+// instant from the second launch on. Cooking happens in a host of its own while
+// the gallery is open; the visual that is on is not touched. ──
 static const int kThumbW = 192, kThumbH = 108;
 static std::unordered_map<int, GLuint> gThumbTex;   // shader id → GL texture
 static std::set<int> gThumbMissing;                 // ids with no thumb on disk
-static int gThumbGen = -1;                          // entry index being cooked, -1 idle
-static int gThumbRestore = -2;                      // shader to reload when done (-1 = none, -2 = unset)
 static std::string thumbPath(int id) {
     std::string dir = appSupportFile("thumbs");
 #ifndef _WIN32
@@ -5620,10 +6012,11 @@ static bool loadThumbFromDisk(int id) {
     return true;
 }
 // box-filter the live output down to the thumb, save it, upload it
+static ShaderHost gCook;      // the previews are made in here: never the picture on the bed's glass or the projector
 static void makeThumbFromOutput(int id) {
     std::vector<unsigned char> rgba;
-    if (!gShaders.readOutput(rgba)) return;
-    const int W = gShaders.renderW, H = gShaders.renderH;
+    if (!gCook.readOutput(rgba)) return;
+    const int W = gCook.renderW, H = gCook.renderH;
     std::vector<unsigned char> rgb((size_t)kThumbW * kThumbH * 3);
     for (int y = 0; y < kThumbH; y++) {
         int y0 = y * H / kThumbH, y1 = std::max(y0 + 1, (y + 1) * H / kThumbH);
@@ -5654,33 +6047,29 @@ static int cookThumbnails() {
         for (const auto& e : ents)
             if (!gThumbTex.count(e.id) && !loadThumbFromDisk(e.id)) gThumbMissing.insert(e.id);
     }
-    // nothing left → put the user's shader back
     auto nextMissing = [&]() -> int {
         for (int i = 0; i < (int)ents.size(); i++)
             if (gThumbMissing.count(ents[i].id) && !gDeletedShaders.count(ents[i].id)) return i;
         return -1;
     };
-    if (gThumbGen < 0) {
-        int nx = nextMissing();
-        if (nx < 0) return 0;
-        gThumbRestore = gShaders.currentIndex();
-        gThumbGen = nx;
-    }
-    if (gShaders.load(gThumbGen)) {
+    const int nx = nextMissing();
+    if (nx < 0) { if (gCook.currentIndex() >= 0) gCook.unload(); return 0; }
+    // A new Mac has every preview still to make, a few hundred of them. They used to be drawn in the live
+    // host, so opening Visual flicked through the whole library on the glass and the projector. Now the
+    // visual that is on stays on. One preview every few frames, so the window keeps answering.
+    static int wait = 0;
+    if (++wait < 4) return (int)gThumbMissing.size();
+    wait = 0;
+    if (gCook.entries().empty()) gCook.loadLibrary(shaderLibraryDir());
+    int at = -1;
+    for (int i = 0; i < (int)gCook.entries().size(); i++) if (gCook.entries()[i].id == ents[nx].id) { at = i; break; }
+    if (at >= 0 && gCook.load(at)) {
         AudioUniforms au;
         au.level = 0.6f; au.bass = 0.7f; au.mid = 0.5f; au.high = 0.4f; au.sub = 0.6f; au.lowMid = 0.5f; au.onset = 0.3f; au.bpm = 120;
-        for (int k = 0; k < 6; k++) gShaders.render(4.0f + k * 0.03f, au, 0.5f, 0.5f, 0.0f);
-        makeThumbFromOutput(ents[gThumbGen].id);
-    } else {
-        gThumbMissing.erase(ents[gThumbGen].id);   // does not compile: skip it for good
+        for (int k = 0; k < 6; k++) gCook.render(4.0f + k * 0.03f, au, 0.5f, 0.5f, 0.0f);
+        makeThumbFromOutput(ents[nx].id);
     }
-    int nx = nextMissing();
-    if (nx < 0) {
-        if (gThumbRestore >= 0) gShaders.load(gThumbRestore); else gShaders.unload();
-        gThumbGen = -1; gThumbRestore = -2;
-        return 0;
-    }
-    gThumbGen = nx;
+    gThumbMissing.erase(ents[nx].id);      // made, or it does not compile here: not tried again until the next launch
     return (int)gThumbMissing.size();
 }
 
@@ -5753,7 +6142,7 @@ static int vidAdd(const std::string& path) {
 }
 // once a frame: the chosen video's newest picture becomes the visual (through the same look as every visual)
 static void vidFrame() {
-    if (gVidSel < 0 || gThumbGen >= 0) return;
+    if (gVidSel < 0) return;
     if (gShaders.currentIndex() >= 0) { vidStop(); return; }      // a shader was chosen instead
     gVid.update();
     gShaders.showTexture(gVid.texture(), gVid.w, gVid.h);
@@ -5857,7 +6246,7 @@ static void drawShadersBody(float w) {
                 if (xh) { ImGui::SetTooltip("take it out of the library (the file stays where it is)"); if (ImGui::IsMouseReleased(0)) removeVid = i; }
                 else if (v.missing) ImGui::SetTooltip("the file is no longer at\n%s", v.path.c_str());
             }
-            if (pressed && !xh && !sel && gThumbGen < 0) vidChoose(i);
+            if (pressed && !xh && !sel) vidChoose(i);
         }
         if (removeVid >= 0) {
             if (gVidSel == removeVid) vidStop(); else if (gVidSel > removeVid) gVidSel--;
@@ -5883,8 +6272,8 @@ static void drawShadersBody(float w) {
         if (gDeletedShaders.count(e.id)) { hidden++; continue; }
         if (!f.empty() && lower(e.title).find(f) == std::string::npos) continue;
         char id[24]; snprintf(id, sizeof id, "##sh%d", i);
-        bool sel = i == gShaders.currentIndex() && gThumbGen < 0;
-        if (tile(id, e.title.c_str(), sel, e.id) && !sel && gThumbGen < 0) {
+        bool sel = i == gShaders.currentIndex();
+        if (tile(id, e.title.c_str(), sel, e.id) && !sel) {
             if (!gShaders.load(i))
                 printf("shader load failed [%s]: %s\n", e.title.c_str(), gShaders.lastError.c_str());
         }
@@ -6217,7 +6606,7 @@ static void updateVisAxes() {
             fclose(f);
         }
     }
-    if (!gShaders.active() || gThumbGen >= 0) return;
+    if (!gShaders.active()) return;
     auto& ps = gShaders.params();
     int ci = gShaders.currentIndex();
     int id = ci >= 0 && ci < (int)gShaders.entries().size() ? gShaders.entries()[ci].id : -1;
@@ -6300,7 +6689,7 @@ static void updateVisColour() {
             fclose(f);
         }
     }
-    if (!gShaders.active() || gThumbGen >= 0) return;
+    if (!gShaders.active()) return;
     int ci = gShaders.currentIndex();
     int id = ci >= 0 && ci < (int)gShaders.entries().size() ? gShaders.entries()[ci].id : -1;
     if (id == gVisColId) return;
@@ -6474,7 +6863,7 @@ static void drawVisualBody(GLFWwindow* win, float w, int part = 0) {
         if (gFontSmall) ImGui::PushFont(gFontSmall);
         dl->AddText(ImVec2(o.x + 2, o.y + 2), W(0.36f), "VISUAL");
         if (gFontSmall) ImGui::PopFont();
-        const bool has = gShaders.active() && gThumbGen < 0;
+        const bool has = gShaders.active();
         dl->PushClipRect(ImVec2(o.x, o.y), ImVec2(o.x + w - 190, o.y + 48), true);
         dl->AddText(ImVec2(o.x + 2, o.y + 20), W(has ? 0.95f : 0.45f), has ? (gVidSel >= 0 ? gVids[gVidSel].name.c_str() : gShaders.currentTitle()) : "None chosen");
         dl->PopClipRect();
@@ -6606,7 +6995,6 @@ static void drawVisualBody(GLFWwindow* win, float w, int part = 0) {
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("every control back to how the visual was written");
         ImGui::SetCursorScreenPos(after);
     }
-    if (gThumbGen >= 0) cookThumbnails();     // a preview still being made when the library closed: let it finish
     updateVisAxes();
     drawVisAxesPad(cw);
     {
@@ -7814,31 +8202,34 @@ static void drawShellHeader(ImDrawList* dl, float W_) {
     auto spacedC = [&](ImVec2 c, ImU32 col, const char* t, float size, float tr) { float sz = size; ff(sz); spaced(ImVec2(c.x - spacedW(t, size, tr) / 2, c.y - sz / 2), col, t, size, tr); };
     static const char* modes[3] = {"AUDIO", "VISUAL", "ARTIFACT"};
     const float cw = 168, ch = 42, x0 = std::floor(W_ / 2 - 1.5f * cw), y0 = 24;
+    const bool art = gMode >= 2;      // OmniSynth (3) and Orbits (4) are two of Artifact's pages
     for (int t = 0; t < 3; t++) {
         const ImVec2 a(x0 + t * cw, y0), b(a.x + cw, a.y + ch);
         ImGui::SetCursorScreenPos(a);
         char id[16]; snprintf(id, sizeof id, "##cm%d", t);
-        if (ImGui::InvisibleButton(id, ImVec2(cw, ch))) { if (t == 2 && gMode != 2) gArtifactTab = 3; gMode = t; }      // Artifact always opens on Create; Tune is one tap further
-        const bool on = t == gMode;
+        if (ImGui::InvisibleButton(id, ImVec2(cw, ch))) { if (t != 2) gMode = t; else if (!art) { gArtifactTab = 3; gMode = 2; } }      // Artifact always opens on Create; Tune and OmniSynth are one tap further
+        const bool on = t == 2 ? art : t == gMode;
         if (on) dl->AddRectFilled(ImVec2(a.x + 6, a.y), ImVec2(b.x - 6, b.y), K(1), ch / 2);
         spacedC(ImVec2(a.x + cw / 2, a.y + ch / 2), on ? IM_COL32(10, 10, 10, 255) : K(ImGui::IsItemHovered() ? 1.0f : 0.8f), modes[t], 15.0f, 2.6f);
+        if (t == 2 && !on && (gOmni.orbit.load() || gOrb.run.load())) dl->AddCircleFilled(ImVec2(b.x - 10, a.y + ch / 2), 3, K(0.9f));      // its lights are still travelling
     }
-    if (gMode == 2) {
+    if (art) {
         // Artifact's own pages, under its word
         // (the sounds live inside Create; playing a set lives in Audio)
-        static const char* subs[2] = {"CREATE", "TUNE"};
-        static const int tabOf[2] = {3, 0};
+        static const char* subs[4] = {"CREATE", "TUNE", "OMNISYNTH", "ORBITS"};
+        static const int tabOf[4] = {3, 0, -1, -1};      // -1: OmniSynth, Orbits
         if (gArtifactTab != 0) gArtifactTab = 3;
         float tw = 0; for (const char* s : subs) tw += spacedW(s, 11.5f, 1.6f) + 28; tw -= 28;
         float x = std::floor(W_ / 2 - tw / 2);
-        for (int t = 0; t < 2; t++) {
+        for (int t = 0; t < 4; t++) {
             const float w1 = spacedW(subs[t], 11.5f, 1.6f);
             ImGui::SetCursorScreenPos(ImVec2(x - 8, 72));
             char id[16]; snprintf(id, sizeof id, "##cs%d", t);
-            if (ImGui::InvisibleButton(id, ImVec2(w1 + 16, 22))) gArtifactTab = tabOf[t];
-            const bool on = tabOf[t] == gArtifactTab;
+            if (ImGui::InvisibleButton(id, ImVec2(w1 + 16, 22))) { if (t >= 2) gMode = t + 1; else { gMode = 2; gArtifactTab = tabOf[t]; } }
+            const bool on = t >= 2 ? gMode == t + 1 : gMode == 2 && tabOf[t] == gArtifactTab;
             spaced(ImVec2(x, 77), K(on ? 0.9f : ImGui::IsItemHovered() ? 0.7f : 0.38f), subs[t], 11.5f, 1.6f);
             if (on) dl->AddLine(ImVec2(x, 93), ImVec2(x + w1, 93), K(0.85f), 1.5f);
+            else if ((t == 2 && gOmni.orbit.load()) || (t == 3 && gOrb.run.load())) dl->AddCircleFilled(ImVec2(x + w1 + 10, 84), 2.5f, K(0.9f));
             x += w1 + 28;
         }
     }
@@ -7849,6 +8240,7 @@ static void drawShellHeader(ImDrawList* dl, float W_) {
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Settings");
 }
 
+#include "resonance.inc"
 static void drawSoundsBody(float w, int part);
 // ───────── Artifact > Create: the composer ─────────
 // One light page: the composition on the left (what the journey is, how its
@@ -7905,6 +8297,51 @@ static void bendJourney(float d) {
 #include "cue_music.inc"
 #endif
 
+// The music model is fixed while the app runs (MRT2 and MRT3 keep separate pieces and
+// engines), so changing it restarts AVA OS: the choice is written to model.txt, read at
+// the next start when the launch itself does not say (AVA_MRT3 / AVA_MRT3_PYTHON).
+#ifdef __APPLE__
+static bool mrt3Available(std::string* why) {
+    const char* home = getenv("MAGENTA_HOME"); const char* h = getenv("HOME");
+    const std::string root = home ? std::string(home) + "/magenta-rt-v3" : std::string(h ? h : "") + "/Documents/Magenta/magenta-rt-v3";
+    if (access((root + "/models/mrt3_base/mrt3_base.mlxfn").c_str(), R_OK) != 0) { if (why) *why = "MRT3 is not downloaded: mrt models download mrt3_base"; return false; }
+    return true;
+}
+static void modelPrefAtLaunch() {
+    if (getenv("AVA_MRT3") || getenv("AVA_MRT3_PYTHON") || getenv("AVA_SHOT")) return;
+    char w[16] = {0};
+    if (FILE* f = fopen(appSupportFile("model.txt").c_str(), "r")) { if (!fgets(w, sizeof w, f)) w[0] = 0; fclose(f); }
+    if (strncmp(w, "mrt3", 4) != 0 || !mrt3Available(nullptr)) return;
+    setenv("AVA_MRT3", "1", 1);
+    // without the in-app engine it runs on a Python worker: the places the launcher looks
+    const std::string h = getenv("HOME") ? getenv("HOME") : "";
+    if (access(appSupportFile("magenta/libava_a2a.dylib").c_str(), R_OK) != 0)
+        for (const char* py : {"/magenta-rt/.venv/bin/python", "/Jammer/.venv/bin/python"})
+            if (access((h + py).c_str(), X_OK) == 0) { setenv("AVA_MRT3_PYTHON", (h + py).c_str(), 1); break; }
+}
+static void relaunchWithModel(bool mrt3) {
+    if (FILE* f = fopen(appSupportFile("model.txt").c_str(), "w")) { fputs(mrt3 ? "mrt3\n" : "mrt2\n", f); fclose(f); }
+    char exe[4096]; uint32_t sz = sizeof exe;
+    if (_NSGetExecutablePath(exe, &sz) != 0) return;
+    std::string app = exe;
+    const size_t cut = app.rfind("/Contents/MacOS/");
+    if (cut == std::string::npos) return;
+    app.resize(cut);
+    // a helper waits for this AVA OS to finish quitting (it lets go of the audio first), then opens it again
+    char script[256];
+    snprintf(script, sizeof script, "while kill -0 %d 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open -- \"$0\"", (int)getpid());
+    const pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        unsetenv("AVA_MRT3"); unsetenv("AVA_MRT3_PYTHON");
+        execl("/bin/sh", "sh", "-c", script, app.c_str(), (char*)nullptr);
+        _exit(127);
+    }
+    if (pid > 0) gQuit.store(true);
+}
+#endif
+
+static float& gGridViewTurn = gMagenta.viewTurn;     // the instrument panel: how far the eye has been walked round the grid (kept with the piece, on the "grid" line)
 static void drawComposer(ImDrawList* dl, float W_, float H_) {
     ImGuiIO& io = ImGui::GetIO();
     ImFont* F = ImGui::GetFont();
@@ -7912,7 +8349,7 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
     auto K = [](float a) { return IM_COL32(255, 255, 255, (int)(a * 255)); };   // the ink: white on the app's dark
     const ImU32 kCard = IM_COL32(16, 16, 18, 245), kLine = IM_COL32(255, 255, 255, 10), kWhite = IM_COL32(10, 10, 10, 255);   // kWhite: text on a filled (white) pill
     auto P = [](int a) { return IM_COL32(120, 190, 255, a); };
-    static const char* kZoneName[NZONES] = {"HEAD", "HEART", "BELLY", "ROOT", "FEET"};
+    static const char* kZoneName[NZONES] = {"HEAD", "HEART", "BELLY", "BUTT", "FEET"};
     static const char* kFam[11] = {"DRUMS", "BASS", "KEYS", "STRINGS", "WINDS", "TEXTURE", "CELLO", "CELLO", "OCEAN", "RAIN", "BED"};
     static const char* kPlayed[MagentaSrc::kArtic] = {"BOW", "PLUCK", "STRIKE", "SWELL", "GLIDE"};
     const int NI = MagentaSrc::kSlots - 1;            // five instruments; the sixth source is the journey's description
@@ -7923,11 +8360,13 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
     auto clamp01 = [](float v) { return std::min(1.0f, std::max(0.0f, v)); };
     auto up = [](std::string t) { for (char& c : t) c = (char)toupper((unsigned char)c); return t; };
     // only the sizes the fonts were made at: a scaled-down glyph picks up its neighbour in the atlas
-    auto ff = [&](float& size) -> ImFont* { if (size <= 14.6f && gFontSmall) { size = gFontSmall->FontSize; return gFontSmall; } if (size < 20.0f) size = F->FontSize; return F; };
+    auto ff = [&](float& size) -> ImFont* { if (size <= 14.6f && gFontSmall) { size = gFontSmall->FontSize; return gFontSmall; } if (size < 20.0f) size = F->FontSize; else if (gFontBig) return gFontBig; return F; };
     auto textW = [&](const char* t, float size) { ImFont* f = ff(size); return f->CalcTextSizeA(size, FLT_MAX, 0, t).x; };
     auto text = [&](ImVec2 p, ImU32 c, const char* t, float size) { ImFont* f = ff(size); dl->AddText(f, size, ImVec2(std::floor(p.x), std::floor(p.y)), c, t); };
-    auto spacedW = [&](const char* t, float size, float tr) { ImFont* f = ff(size); float x = 0; for (const char* c = t; *c; c++) { const char s[2] = {*c, 0}; x += f->CalcTextSizeA(size, FLT_MAX, 0, s).x + tr; } return x - tr; };
-    auto spaced = [&](ImVec2 p, ImU32 col, const char* t, float size, float tr) { ImFont* f = ff(size); float x = p.x; for (const char* c = t; *c; c++) { const char s[2] = {*c, 0}; dl->AddText(f, size, ImVec2(std::floor(x), std::floor(p.y)), col, s); x += f->CalcTextSizeA(size, FLT_MAX, 0, s).x + tr; } };
+    bool plain = false;      // the canvas and TOOLS write the same way: sentence case, no spread letters
+    auto calmCase = [](const char* t) { std::string o; bool first = true; for (const char* c = t; *c;) { std::string w; while (*c && *c != ' ') w += *c++; bool keep = false; for (char ch : w) keep |= (ch >= '0' && ch <= '9') || ch == '#'; for (char& ch : w) if (!keep) { ch = (char)(first ? toupper((unsigned char)ch) : tolower((unsigned char)ch)); if (isalpha((unsigned char)ch)) first = false; } first = false; o += w; while (*c == ' ') o += *c++; } return o; };
+    auto spacedW = [&](const char* t, float size, float tr) { if (plain) return textW(calmCase(t).c_str(), size + 1); ImFont* f = ff(size); float x = 0; for (const char* c = t; *c; c++) { const char s[2] = {*c, 0}; x += f->CalcTextSizeA(size, FLT_MAX, 0, s).x + tr; } return x - tr; };
+    auto spaced = [&](ImVec2 p, ImU32 col, const char* t, float size, float tr) { if (plain) { text(p, col, calmCase(t).c_str(), size + 1); return; } ImFont* f = ff(size); float x = p.x; for (const char* c = t; *c; c++) { const char s[2] = {*c, 0}; dl->AddText(f, size, ImVec2(std::floor(x), std::floor(p.y)), col, s); x += f->CalcTextSizeA(size, FLT_MAX, 0, s).x + tr; } };
     auto spacedC = [&](ImVec2 c, ImU32 col, const char* t, float size, float tr) { float sz = size; ff(sz); spaced(ImVec2(c.x - spacedW(t, size, tr) / 2, c.y - sz / 2), col, t, size, tr); };
     auto card = [&](ImVec2 a, ImVec2 b, float r = 24.0f) { dl->AddRectFilled(a, b, kCard, r); dl->AddRect(a, b, kLine, r); };
     // a thin line with a round black thumb; true while it is being dragged
@@ -8051,15 +8490,132 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
         else { gMagenta.power(true); wantPlay = true; }
     };
 
+    // each instrument's colour: its band in the soundwave and the mark on its row
+    auto layerCol = [](int k, int al) {
+        static const unsigned char c[5][3] = {{52, 84, 214}, {120, 190, 255}, {72, 176, 160}, {206, 122, 168}, {150, 120, 230}};
+        if (k >= 0 && k < 5) { const float* v = canvasCol(k); return ImGui::ColorConvertFloat4ToU32(ImVec4(v[0], v[1], v[2], al / 255.0f)); }      // an instrument has one colour everywhere
+        const unsigned char* q = c[((k % 5) + 5) % 5];
+        return IM_COL32(q[0], q[1], q[2], al);
+    };
+    // the same colour as a lit surface: sh 0 .. 1 how much light falls on it, hl its highlight
+    auto shadeCol = [&](int k, float sh, float hl, int al) {
+        const ImU32 c = layerCol(k, 255);
+        const float r = (float)(c & 255), g = (float)((c >> 8) & 255), b = (float)((c >> 16) & 255);
+        return IM_COL32((int)std::min(255.0f, 0.10f * r + 0.90f * r * sh + 255 * hl), (int)std::min(255.0f, 0.10f * g + 0.90f * g * sh + 255 * hl), (int)std::min(255.0f, 0.14f * b + 0.86f * b * sh + 255 * hl), al);
+    };
+    // a name as it is written, not shouted (what you typed yourself is left as it is)
+    auto calmName = [&](int k) { std::string t = titleOf(gMagenta.slots[k]); bool first = true;
+        if (!gMagenta.slots[k].name[0]) for (char& c : t) { if ((unsigned char)c < 128) c = (char)(first ? std::toupper((unsigned char)c) : std::tolower((unsigned char)c)); first = false; }
+        return t; };
+    const bool bandLive = gBand.on && !gBand.turns().empty() && (playing || getenv("AVA_BAND_DEMO"));
+    // what happens next in the piece, the soonest first
+    auto upcoming = [&]() -> const auto& {
+        const float now = (float)(gPieceT / len);
+        struct Ev { float t; char what[96]; int k; bool lead; }; static std::vector<Ev> ev; ev.clear();
+        auto add = [&](float t, int k, const char* w1, const char* w2) { if (t <= now + 0.0005f) return; Ev e; e.t = t; e.k = k; e.lead = !std::strcmp(w2, " leads"); snprintf(e.what, sizeof e.what, "%s%s", w1, w2); ev.push_back(e); };
+        for (int k = 0; k < NI; k++) if (used(k)) {
+            const MagentaSrc::Slot& q = gMagenta.slots[k]; const std::string t = calmName(k);
+            if (q.from > 0.002f) add(q.from, k, t.c_str(), " enters");
+            if (q.to < 0.998f) add(q.to - gMagenta.pieceFade, k, t.c_str(), " leaves");
+        }
+        for (size_t i = 1; i + 1 < gCurve.size(); i++) {
+            if (gCurve[i].y > gCurve[i - 1].y && gCurve[i].y >= gCurve[i + 1].y) add(gCurve[i].x, -1, "Peak", "");
+            else if (gCurve[i].y < gCurve[i - 1].y && gCurve[i].y <= gCurve[i + 1].y) add(gCurve[i].x, -1, "Valley", "");
+        }
+        if (bandLive) for (const BandSpan& s : bandSpans()) if (s.part == AgentBand::Lead && s.t0 < 1.0f) add(s.t0, s.slot, calmName(s.slot).c_str(), " leads");
+        add(1.0f, -1, gPieceLoop ? "Back to the start" : "The end", "");
+        std::sort(ev.begin(), ev.end(), [](const Ev& a, const Ev& b) { return a.t < b.t; });
+        return ev;
+    };
+    // ── bottom: stop · record · time · where it is · generate ──
+    auto foot = [&]() {
+        const float yc = H_ - 52, M0 = sh.M, M = M0 + ((gCanvasOn && gCreatePage == 1) || gCreatePage == 2 ? 118.0f : 0.0f);      // on the canvas, play and the colors stand first, in the corner
+        const bool rec = gRec.on();
+        ImGui::SetCursorScreenPos(ImVec2(M, yc - 18));
+        if (ImGui::InvisibleButton("##crec", ImVec2(36, 36)) && (ready || rec)) {
+            if (!rec) {
+                time_t tt = time(nullptr); char stamp[32]; strftime(stamp, sizeof stamp, "%Y-%m-%d %H%M%S", localtime(&tt));
+                const char* home = getenv("HOME");
+                const std::string root = std::string(home ? home : ".") + "/Music/AVA OS", name = std::string("Journey ") + stamp;
+                gMagRecFolder.clear();
+                gMagRecMsg = gRec.start(root + "/" + name, name) ? "" : "could not write to " + root;
+            } else { const long lost = gRec.lost(); gMagRecFolder = gRec.stop(); gMagRecMsg = gMagRecFolder.empty() ? "too short to keep" : lost ? "saved, with gaps: the disk fell behind" : "saved to " + gMagRecFolder; }
+        }
+        dl->AddCircleFilled(ImVec2(M + 18, yc), rec ? 8.0f + 1.5f * (float)std::sin(glfwGetTime() * 5.0) : 7.0f, IM_COL32(240, 84, 76, ready || rec ? 255 : 90), 24);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip(rec ? "stop and save the set" : "record a full set: the music and all five sections, one file each, ready for Play");
+        char tm[40]; snprintf(tm, sizeof tm, "%d:%02d / %d:%02d", (int)gPieceT / 60, (int)gPieceT % 60, (int)len / 60, (int)len % 60);
+        text(ImVec2(M + 52, yc - 9), K(0.95f), tm, 15.5f);      // on the bar's centre line, with the dot, the scrubber, the mic and play
+        {
+            char line[200]; std::string why;
+            if (rec) { const int rs = (int)gRec.seconds(); snprintf(line, sizeof line, "recording %d:%02d", rs / 60, rs % 60); }
+            else if (st == MagentaSrc::Off && !gMagenta.installed(&why)) snprintf(line, sizeof line, "%s", why.c_str());
+            else if (playing) {
+                // what it plays through, and what the leveller is doing: the first things to look at when nothing is heard
+                const bool dev = gSelDevice >= 0 && gSelDevice < (int)gDevices.size();
+                char gaps[32] = ""; if (gMagenta.dropped > 0) snprintf(gaps, sizeof gaps, "  \xC2\xB7  %d gap%s", gMagenta.dropped, gMagenta.dropped == 1 ? "" : "s");
+                snprintf(line, sizeof line, "%s%s%s", dev ? gDevices[gSelDevice].name.c_str() : "No output chosen", dev && gDevices[gSelDevice].channels < 7 ? "  \xC2\xB7  no bed connected" : "", gaps);
+            }
+            else if (!gMagRecMsg.empty()) snprintf(line, sizeof line, "%s", gMagRecMsg.c_str());
+            else snprintf(line, sizeof line, "%s", st == MagentaSrc::Off ? "" : gMagenta.status().c_str());
+            dl->PushClipRect(ImVec2(M + 52, yc + 12), ImVec2(W_ - M0 - 270, yc + 34), true);
+            text(ImVec2(M + 52, yc + 15), K(0.45f), line, 12.0f);
+            dl->PopClipRect();
+        }
+        const float gx = W_ - M0 + 28;      // play lives in the COMPOSITION card now: the scrubber and the mic run to the edge
+        float v = (float)(gPieceT / len);
+        // (start over sits beside PLAY, in the COMPOSITION card)
+        const float sx = M + 196, sw = gx - 44 - 56 - sx;
+        if (slider("##cpos", ImVec2(sx, yc), sw, &v)) pieceSeek(v * len);
+        {   // MIC: a voice or an instrument with the model's music. Right-click: the LIVE page (follow, mirror, loops, cue)
+            const ImVec2 mc(gx - 46, yc);
+            ImGui::SetCursorScreenPos(ImVec2(mc.x - 18, mc.y - 18));
+            if (ImGui::InvisibleButton("##cmic", ImVec2(36, 36))) { setMic(!gMicOn); if (gMicOn) gCreateRight = 2; }
+            const bool h = ImGui::IsItemHovered(), live = gMicOn && gIn.running();
+            if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) gCreateRight = 2;
+            if (h) {
+                if (!gMicOn) ImGui::SetTooltip("mic: play or sing with the model's music (heard and felt).\nIts controls are on the LIVE page, on the right.");
+                else if (live) ImGui::SetTooltip("mic on: %s\nclick to turn off  \xC2\xB7  LIVE (on the right): follow your notes, mirror a phrase, loops, cue", gInDevName.c_str());
+                else ImGui::SetTooltip("mic: %s", micAuthStatus() == 1 ? "blocked by macOS (System Settings > Privacy > Microphone)" : gIn.lastError.empty() ? "starting" : gIn.lastError.c_str());
+            }
+            const ImU32 bg = gMicOn ? K(0.92f) : K(h ? 0.14f : 0.06f), fg = gMicOn ? kWhite : K(h ? 0.95f : 0.7f);
+            if (live) { const float pk = std::min(1.0f, gIn.peak.load() * 1.6f); if (pk > 0.01f) dl->AddCircle(mc, 17 + 4 * pk, gIn.peak.load() > 0.98f ? IM_COL32(255, 120, 90, 220) : P((int)(90 + 140 * pk)), 32, 2.0f); }
+            else if (gMicOn) dl->AddCircle(mc, 18, IM_COL32(255, 190, 80, 220), 32, 1.5f);
+            dl->AddCircleFilled(mc, 16, bg, 32);
+            dl->AddRectFilled(ImVec2(mc.x - 3, mc.y - 8), ImVec2(mc.x + 3, mc.y + 2), fg, 3);
+            dl->PathArcTo(ImVec2(mc.x, mc.y - 1), 6, 0.0f, 3.1415927f, 16);
+            dl->PathStroke(fg, 0, 1.5f);
+            dl->AddLine(ImVec2(mc.x, mc.y + 5), ImVec2(mc.x, mc.y + 8), fg, 1.5f);
+        }
+    };
+    {   // screenshot hooks: AVA_CREATE_AT=0..1 where the piece is · AVA_CREATE_PAGE=0 choose, 1 play, 2 tools · AVA_CREATE_AHEAD=1 what is coming
+        static bool once = false;
+        if (!once) { once = true;
+            for (const char* e : {"RIGHT", "RANGE", "SHAPE", "SPAN", "AHEAD", "LOOP", "LOOPS", "MENU", "RENEW", "SUPPORT", "OPEN", "BUILD"}) if (getenv((std::string("AVA_CREATE_") + e).c_str())) gCreatePage = 2;
+            if (const char* e = getenv("AVA_CREATE_PAGE")) gCreatePage = std::min(2, std::max(0, atoi(e)));
+            if (const char* e = getenv("AVA_CREATE_AT")) { pieceSeek(atof(e) * pieceLen()); }
+            if (const char* e2 = getenv("AVA_CREATE_INTENT")) { magMood(kIntent[std::min(5, std::max(0, atoi(e2)))]); if (const char* e = getenv("AVA_CREATE_AT")) pieceSeek(atof(e) * pieceLen()); }
+            if (const char* e3 = getenv("AVA_CREATE_SPAN")) { float a2, b2, c2; if (sscanf(e3, "%f,%f,%f", &a2, &b2, &c2) == 3) { gMagenta.slots[0].span[0] = a2; gMagenta.slots[0].span[1] = b2; gMagenta.slots[0].span[2] = c2; } }
+            if (const char* e4 = getenv("AVA_CREATE_SHAPE")) gShapeOpen = atoi(e4);      // picking a purpose closed it
+            if (getenv("AVA_CREATE_LOOP")) gPieceLoop = true;
+            if (const char* e = getenv("AVA_PIECE_SEC")) setPieceLen(atof(e));
+            if (getenv("AVA_CREATE_AHEAD")) gScoreView = 2; }
+    }
+#include "create_simple.inc"
+    if (gCreatePage < 2) { if (gCreatePage || playing || gRec.on()) foot();      // nothing to scrub while choosing
+        ImGui::PopStyleVar(2); return; }
+    plain = true;
     // ── left: the composition ──
     {
         const ImVec2 a(M, top), b(M + LW, bottom);
         card(a, b);
         const float x0 = a.x + 28, iw = LW - 56;
         float y = a.y + 22;
+        // a short window: the gaps close up and the curve is lower, so the soundwave, five instruments and Cue all fit
+        const bool tight = b.y - a.y < 730.0f;
+        const float g16 = tight ? 10.0f : 16.0f, curveH = tight ? 56.0f : 84.0f, rowGap = tight ? 4.0f : 5.0f, footPad = tight ? 14.0f : 18.0f;
         spaced(ImVec2(x0, y + 12), K(0.95f), "COMPOSITION", 15.0f, 3.4f);
         {   // where it starts from: a mood
-            const std::string jn = up(gMood >= 0 && gMood < kMagMoodN ? std::string(kMagMoods[gMood].name) : std::string("Blank piece"));
+            const std::string jn = std::string(gMood >= 0 && gMood < kMagMoodN ? std::string(kMagMoods[gMood].name) : std::string("Blank piece"));
             const float pw = std::min(std::max(110.0f, iw - 172.0f), textW(jn.c_str(), 13.5f) + 58), ph = 40;
             const ImVec2 p(x0 + iw - pw, y);
             ImGui::SetCursorScreenPos(p);
@@ -8079,28 +8635,117 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                     if (ImGui::MenuItem(kMagMoods[j].name, nullptr, gMood == j)) magMood(j);
                 ImGui::Separator();
                 if (ImGui::MenuItem("Blank piece", nullptr, gMood == -1)) magMood(-1);
+                ImGui::Separator(); if (ImGui::MenuItem("Start over", nullptr, false, gMood >= 0 || playing)) { pieceSeek(0); if (st == MagentaSrc::Ready) gMagenta.restart(); }
                 ImGui::EndPopup();
             }
         }
-        y += 40 + 16;
-        {   // PLAY: the piece's one transport button, with the piece (pause while it plays, LOADING while the model comes up)
-            const float ph = 48;
-            std::string why; const bool inst = st != MagentaSrc::Off || gMagenta.installed(&why);
-            ImGui::SetCursorScreenPos(ImVec2(x0, y));
-            if (ImGui::InvisibleButton("##cgen", ImVec2(iw, ph)) && inst) playToggle();
-            const bool hov = ImGui::IsItemHovered();
-            const float yc = y + ph / 2;
-            dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + iw, y + ph), K(inst ? (hov ? 0.86f : 1.0f) : 0.3f), ph / 2);
-            const bool loading = !playing && (wantPlay || st == MagentaSrc::Loading);
-            const char* word = playing ? "PAUSE" : loading ? "LOADING" : "PLAY";
-            const float ww = spacedW(word, 15.0f, 3.2f), gap = loading ? 0.0f : 26.0f, px = std::floor(x0 + iw / 2 - (ww + gap) / 2);
-            if (playing) { dl->AddRectFilled(ImVec2(px, yc - 7), ImVec2(px + 4.5f, yc + 7), kWhite, 1.5f); dl->AddRectFilled(ImVec2(px + 8.5f, yc - 7), ImVec2(px + 13, yc + 7), kWhite, 1.5f); }
-            else if (!loading) dl->AddTriangleFilled(ImVec2(px, yc - 8), ImVec2(px, yc + 8), ImVec2(px + 13, yc), kWhite);
-            spacedC(ImVec2(px + gap + ww / 2, yc), kWhite, word, 15.0f, 3.2f);
-            if (hov) ImGui::SetTooltip("%s", !inst ? why.c_str() : playing ? "pause" : ready ? "play: the music is written as it goes" : "the first time it loads the music model: about 15 seconds");
-            y += ph + 16;
+        y += 40 + g16;
+        {   // play and the colors stand in the corner, exactly as on the canvas
+            const ImVec2 g(M + 26, H_ - 52), q(M + 84, H_ - 52); std::string why; const bool inst = st != MagentaSrc::Off || gMagenta.installed(&why), wait = !playing && (wantPlay || st == MagentaSrc::Loading);
+            ImGui::SetCursorScreenPos(ImVec2(g.x - 26, g.y - 26)); if (ImGui::InvisibleButton("##tlplay", ImVec2(52, 52)) && inst) playToggle(); const bool hp = ImGui::IsItemHovered(); if (hp) ImGui::SetTooltip("%s", !inst ? why.c_str() : wait ? "loading" : playing ? "pause this piece" : "play this piece");
+            dl->AddCircleFilled(g, 26, K(!inst ? 0.3f : hp ? 0.86f : 1.0f), 48);
+            if (wait) { const float t = (float)glfwGetTime() * 4; dl->PathArcTo(g, 9, t, t + 4.4f, 28); dl->PathStroke(kWhite, 0, 2.2f); }
+            else if (playing) { dl->AddRectFilled(ImVec2(g.x - 7, g.y - 9), ImVec2(g.x - 2, g.y + 9), kWhite, 1.5f); dl->AddRectFilled(ImVec2(g.x + 2, g.y - 9), ImVec2(g.x + 7, g.y + 9), kWhite, 1.5f); }
+            else dl->AddTriangleFilled(ImVec2(g.x - 6, g.y - 9), ImVec2(g.x - 6, g.y + 9), ImVec2(g.x + 10, g.y), kWhite);
+            ImGui::SetCursorScreenPos(ImVec2(q.x - 22, q.y - 22)); if (ImGui::InvisibleButton("##tlpal", ImVec2(44, 44))) { gCvPal = (gCvPal + 1) % canvasPals(); canvasSave(); } const bool hr = ImGui::IsItemHovered(); const ImU32 rc = K(hr ? 1.0f : 0.7f); if (hr) ImGui::SetTooltip("other colors");
+            dl->AddCircle(q, 21, K(hr ? 0.30f : 0.14f), 40, 1.2f); dl->PathArcTo(q, 8, -0.9f, 4.2f, 28); dl->PathStroke(rc, 0, 1.7f); const ImVec2 t(q.x + 8 * std::cos(-0.9f), q.y + 8 * std::sin(-0.9f)); dl->AddTriangleFilled(ImVec2(t.x - 5, t.y - 3), ImVec2(t.x + 3, t.y - 4), ImVec2(t.x + 1.5f, t.y + 4), rc);
         }
-        {   // the journey in words: it plays as one more source under the instruments
+        static bool more = getenv("AVA_TOOLS_MORE") != nullptr;      // the card shows what is used every time; the rest is one press away
+        if (more) {   // the sound as it plays: the last eight seconds of the model's music, newest at the right
+            // (a mirrored loudness outline that slides by, as in Magenta's own apps; a flat line while silent)
+            // Layers, one on top of the other from the floor: each instrument's part of the music in its
+            // own colour (the music's level shared out by how much of each is in the blend right now: the
+            // model writes one mix, so this is its recipe, not a measurement of each), then the loops, then the mic.
+            static const int kWN = 320, kWL = NI + 2;         // 25 ms each · instruments, loops, mic
+            static float ring[kWN][kWL] = {{0}}; static int at = 0; static float acc = 0, cur[kWL] = {0};
+            static bool demo = getenv("AVA_WAVE_DEMO") != nullptr;     // screenshots: a made-up signal, nothing plays
+            float nowL[kWL] = {0};
+            if (playing) {
+                const float lvl = std::min(1.0f, gMagenta.peak.load() * 2.0f);
+                float share[NI], sum = 0;
+                for (int k = 0; k < NI; k++) { share[k] = used(k) ? std::max(0.0f, gMagenta.slots[k].w * gMagenta.playGain(k)) : 0.0f; sum += share[k]; }
+                for (int k = 0; k < NI; k++) nowL[k] = sum > 1e-4f ? lvl * share[k] / sum : (k == 0 ? lvl : 0.0f);
+                for (int k = 0; k < LiveJam::kLoops; k++) if (gJam.loops[k].state.load() == 1) nowL[NI] = std::max(nowL[NI], std::min(1.0f, gJam.loops[k].peak.load()));
+            }
+            if (gMicOn && gIn.running()) nowL[NI + 1] = std::min(1.0f, gIn.peak.load());
+            for (int k = 0; k < kWL; k++) cur[k] = std::max(cur[k], nowL[k]);
+            acc += std::min(io.DeltaTime, 0.25f);
+            if (demo) {
+                for (int i = 0; i < kWN; i++) {
+                    const double t = i * 0.025, beat = 0.3 + std::pow(std::fabs(std::sin(t * 3.1415927)), 4.0);
+                    for (int k = 0; k < kWL; k++) ring[i][k] = 0;
+                    ring[i][0] = (float)(0.22 * beat);
+                    if (t > 1.6) ring[i][1] = (float)(0.16 * (0.6 + 0.4 * std::sin(t * 5.0)) * std::min(1.0, (t - 1.6) / 1.0));
+                    if (t > 3.6) ring[i][2] = (float)(0.20 * (0.5 + 0.5 * std::fabs(std::sin(t * 9.0))) * std::min(1.0, (t - 3.6) / 1.2));
+                    if (t > 5.0) ring[i][NI] = (float)(0.30 * beat);
+                    if (t > 6.2) ring[i][NI + 1] = (float)(0.55 * std::fabs(std::sin(t * 14.0)) * std::fabs(std::sin(t * 2.2)));
+                }
+                at = 0; acc = 0;
+            }
+            else while (acc >= 0.025f) { acc -= 0.025f; for (int k = 0; k < kWL; k++) { ring[at][k] = cur[k]; cur[k] = nowL[k]; } at = (at + 1) % kWN; }
+            const float wh = tight ? 36.0f : 52.0f, floorY = y + wh - 3, full = wh - 7;
+            const float tagW = spacedW(gMagenta.mrt3() ? "MRT3" : "MRT2", 10.5f, 1.4f) + 26;
+            const float wx0 = x0 + 6 + tagW + 8, wx1 = x0 + iw - 6;
+            const float step = (wx1 - wx0) / (float)(kWN - 2), slide = demo ? 0.0f : acc / 0.025f * step;
+            dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + iw, y + wh), IM_COL32(255, 255, 255, 7), 10);
+            dl->PushClipRect(ImVec2(wx0, y), ImVec2(wx1, y + wh), true);
+            dl->AddLine(ImVec2(wx0, floorY), ImVec2(wx1, floorY), K(0.16f), 1.0f);
+            auto hgt = [&](float v) { return std::pow(std::min(1.0f, std::max(0.0f, v)), 0.7f) * full; };
+            auto area = [&](ImU32 col, const std::function<float(const float*)>& top) {
+                for (int i = 0; i + 1 < kWN; i++) {
+                    const float ha = hgt(top(ring[(at + i) % kWN])), hb = hgt(top(ring[(at + i + 1) % kWN]));
+                    if (ha < 0.4f && hb < 0.4f) continue;
+                    const float xa = wx0 + i * step - slide, xb = xa + step;
+                    dl->AddQuadFilled(ImVec2(xa, floorY - ha), ImVec2(xb, floorY - hb), ImVec2(xb, floorY), ImVec2(xa, floorY), col);
+                }
+            };
+            const ImDrawListFlags wasFlags = dl->Flags;
+            dl->Flags &= ~ImDrawListFlags_AntiAliasedFill;      // the slices meet edge to edge: no seams between them
+            // the instruments, stacked: the top one's whole pile first, then each lower pile over it
+            for (int k = NI - 1; k >= 0; k--)
+                area(layerCol(k, 255), [k](const float* r) { float c = 0; for (int j = 0; j <= k; j++) c += r[j]; return c; });
+            area(IM_COL32(176, 112, 52, 215), [&](const float* r) { return r[NI]; });           // the loops
+            area(IM_COL32(246, 236, 214, 235), [&](const float* r) { return r[NI + 1]; });       // the mic
+            dl->Flags = wasFlags;
+            dl->PopClipRect();
+            ImGui::SetCursorScreenPos(ImVec2(wx0, y));
+            ImGui::Dummy(ImVec2(wx1 - wx0, wh));
+            if (ImGui::IsItemHovered()) {
+                ImGui::BeginTooltip();
+                ImGui::TextDisabled("WHAT IS BEING MADE  \xC2\xB7  THE LAST 8 SECONDS");
+                auto key = [&](ImU32 c, const char* name) { const ImVec2 q = ImGui::GetCursorScreenPos(); ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(q.x, q.y + 3), ImVec2(q.x + 10, q.y + 13), c, 2); ImGui::Dummy(ImVec2(14, 14)); ImGui::SameLine(); ImGui::TextUnformatted(name); };
+                for (int k = NI - 1; k >= 0; k--) if (used(k)) key(layerCol(k, 255), titleOf(gMagenta.slots[k]).c_str());
+                key(IM_COL32(176, 112, 52, 255), "loops");
+                key(IM_COL32(246, 236, 214, 255), "mic");
+                ImGui::TextDisabled("Each instrument is piled on the ones under it: the pile's height is how loud\nthe music is, an instrument's band is its part of the blend (the model writes\none mix, so the bands are its recipe, not each instrument measured).\nLoops and the mic are drawn over the pile at their own level.");
+                ImGui::EndTooltip();
+            }
+            // which model is writing it: click to change (it restarts AVA OS)
+            const char* tag = gMagenta.mrt3() ? "MRT3" : "MRT2";
+            const float tw = spacedW(tag, 10.5f, 1.4f) + 26, th = 20;
+            const ImVec2 tp(x0 + 6, y + (wh - th) / 2);
+            ImGui::SetCursorScreenPos(tp);
+            if (ImGui::InvisibleButton("##cmodel", ImVec2(tw, th))) ImGui::OpenPopup("##cmodelp");
+            const bool mhv = ImGui::IsItemHovered();
+            dl->AddRectFilled(tp, ImVec2(tp.x + tw, tp.y + th), IM_COL32(16, 17, 20, mhv ? 255 : 225), th / 2);
+            dl->AddRect(tp, ImVec2(tp.x + tw, tp.y + th), mhv ? K(0.5f) : kLine, th / 2);
+            spaced(ImVec2(tp.x + 9, tp.y + 4.5f), P(235), tag, 10.5f, 1.4f);
+            { const ImVec2 cv(tp.x + tw - 10, tp.y + th / 2); dl->AddLine(ImVec2(cv.x - 3, cv.y - 1), ImVec2(cv.x, cv.y + 2), K(0.7f), 1.4f); dl->AddLine(ImVec2(cv.x, cv.y + 2), ImVec2(cv.x + 3, cv.y - 1), K(0.7f), 1.4f); }
+            if (mhv) ImGui::SetTooltip("the model writing the music. Click to change it.\nThe sound of the last eight seconds slides by behind.");
+#ifdef __APPLE__
+            if (ImGui::BeginPopup("##cmodelp")) {
+                ImGui::TextDisabled("THE MUSIC MODEL");
+                std::string why; const bool has3 = mrt3Available(&why);
+                if (ImGui::MenuItem("MRT2", "words, key, Spotify, recordings", !gMagenta.mrt3()) && gMagenta.mrt3()) relaunchWithModel(false);
+                if (ImGui::MenuItem("MRT3", "plays along with the mic (LIVE > FOLLOW)", gMagenta.mrt3(), has3) && !gMagenta.mrt3()) relaunchWithModel(true);
+                ImGui::Separator();
+                ImGui::TextDisabled("%s", has3 ? "Changing it restarts AVA OS. Each model keeps its own piece.\nCue (the field at the foot of this card) works with both." : why.c_str());
+                ImGui::EndPopup();
+            }
+#endif
+            y += wh + (tight ? 8.0f : 12.0f);
+        }
+        if (more) {   // the journey in words: it plays as one more source under the instruments
             MagentaSrc::Slot& js = gMagenta.slots[MagentaSrc::kSlots - 1];
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(20, 13));
             ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 22.0f);
@@ -8121,11 +8766,31 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
             if (ImGui::IsItemHovered() && !ImGui::IsItemActive()) ImGui::SetTooltip("a few words for the whole piece (deep ocean at night, slow sunrise in a forest ...).\nIt colours everything the instruments play.");
             ImGui::PopStyleVar(3);
         }
-        y += 44 + 20;
+        y += more ? 44 + (tight ? 14.0f : 20.0f) : 18.0f;
         spaced(ImVec2(x0, y), K(0.9f), "JOURNEY", 13.0f, 2.8f);
+        // Spotify's own play and pause, here while it is open: no need to leave Create to stop the song
+        const SpotifyState spNow = spotifyGet();
+        auto spotifyPlayPause = [&](ImVec2 c) {
+            const bool on = spNow.player == 1;
+            ImGui::SetCursorScreenPos(ImVec2(c.x - 12, c.y - 12));
+            if (ImGui::InvisibleButton("##spplay", ImVec2(24, 24))) spotifyCmd(kSpotifyPlayPause);
+            const bool hv = ImGui::IsItemHovered();
+            dl->AddCircleFilled(c, 12, on ? K(hv ? 0.9f : 1.0f) : IM_COL32(255, 255, 255, hv ? 34 : 16), 24);
+            if (!on) dl->AddCircle(c, 12, kLine, 24);
+            const ImU32 ic = on ? kWhite : K(0.85f);
+            if (on) { dl->AddRectFilled(ImVec2(c.x - 4.5f, c.y - 5), ImVec2(c.x - 1.5f, c.y + 5), ic, 1); dl->AddRectFilled(ImVec2(c.x + 1.5f, c.y - 5), ImVec2(c.x + 4.5f, c.y + 5), ic, 1); }
+            else dl->AddTriangleFilled(ImVec2(c.x - 3.5f, c.y - 5.5f), ImVec2(c.x - 3.5f, c.y + 5.5f), ImVec2(c.x + 5.5f, c.y), ic);
+            if (hv) {
+                if (spNow.denied) ImGui::SetTooltip("macOS is blocking AVA from controlling Spotify:\nallow it in System Settings > Privacy & Security > Automation");
+                else if (!spNow.name.empty()) ImGui::SetTooltip("%s Spotify\n%s  \xC2\xB7  %s", on ? "pause" : "play", spNow.name.c_str(), spNow.artist.c_str());
+                else ImGui::SetTooltip("%s Spotify", on ? "pause" : "play");
+            }
+        };
+        if (gMagenta.mrt3() && spNow.running) spotifyPlayPause(ImVec2(x0 + spacedW("JOURNEY", 13.0f, 2.8f) + 16 + 12, y + 7));
         if (!gMagenta.mrt3()) {   // Spotify style learning uses the MRT2 bridge
             const float lx2 = x0 + spacedW("JOURNEY", 13.0f, 2.8f) + 16, lw2 = spacedW("SPOTIFY", 10.5f, 1.4f) + 22;
-            const float sx2 = lx2 + lw2 + 10, sw2 = x0 + iw - 92 - sx2;
+            if (spNow.running) spotifyPlayPause(ImVec2(lx2 + lw2 + 8 + 12, y + 7));
+            const float sx2 = lx2 + lw2 + 10 + (spNow.running ? 34 : 0), sw2 = x0 + iw - 92 - sx2;
             if (sw2 > 30) {
                 // the SPOTIFY button: on = the piece follows the song Spotify is playing, off = no Spotify in the piece
                 static float lastInfl = 0.5f;
@@ -8134,9 +8799,8 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                 ImGui::SetCursorScreenPos(bp);
                 if (ImGui::InvisibleButton("##spbtn", ImVec2(lw2, 24))) { if (on) { lastInfl = gMagenta.infl; gMagenta.infl = 0; } else gMagenta.infl = lastInfl; gMagenta.save(); }
                 const bool bh = ImGui::IsItemHovered();
-                dl->AddRectFilled(bp, ImVec2(bp.x + lw2, bp.y + 24), on ? K(bh ? 0.9f : 1.0f) : IM_COL32(255, 255, 255, bh ? 34 : 16), 12);
-                if (!on) dl->AddRect(bp, ImVec2(bp.x + lw2, bp.y + 24), kLine, 12);
-                spaced(ImVec2(bp.x + 11, bp.y + 6), on ? kWhite : K(0.8f), "SPOTIFY", 10.5f, 1.4f);
+                artChoice(dl, bp, ImVec2(bp.x + lw2, bp.y + 24), on, bh, 12);
+                spaced(ImVec2(bp.x + 11, bp.y + 6), artInk(on, bh), "SPOTIFY", 10.5f, 1.4f);
                 if (bh) ImGui::SetTooltip(on ? "Spotify is steering the piece: click to turn it off\n%s" : "click: let the song Spotify is playing steer the piece\n%s", gSpInflMsg.c_str());
                 float v = gMagenta.infl;
                 if (slider("##spinfl", ImVec2(sx2, y + 7), sw2, &v, !on)) gMagenta.infl = v < 0.03f ? 0.0f : v;
@@ -8170,7 +8834,7 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
         int prevPt = -1, nextPt = -1;
         for (int i = 0; i < (int)gCurve.size(); i++) { if (gCurve[i].x <= pt - 0.002f) prevPt = i; if (nextPt < 0 && gCurve[i].x > pt + 0.002f) nextPt = i; }
         {   // intensity over the length of the piece: drag the points, double-click to add one
-            const ImVec2 q(x0, y); const float cw = iw, ch = 84;
+            const ImVec2 q(x0, y); const float cw = iw, ch = curveH;
             auto at = [&](ImVec2 p2) { return ImVec2(q.x + p2.x * cw, q.y + (1 - p2.y) * ch); };
             ImGui::SetCursorScreenPos(ImVec2(q.x - 9, q.y - 9));
             ImGui::InvisibleButton("##curve", ImVec2(cw + 18, ch + 18));
@@ -8214,15 +8878,14 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
             }
             if (hv && grab < 0) ImGui::SetTooltip("how intense the music is as the journey goes by: the top is full, the bottom line is near silence.\nDrag a point  ·  double-click to add one  ·  right-click to remove one");
         }
-        y += 84 + 14;
-        {   // in words: where it is, what it just left, what is coming; and two buttons to bend it from here
+        y += curveH + (tight ? 10.0f : 14.0f);
+        if (more) {   // in words: where it is, what it just left, what is coming; and two buttons to bend it from here
             auto word = [](float c) { return c < 0.06f ? "NEAR SILENCE" : c < 0.28f ? "QUIET" : c < 0.52f ? "GENTLE" : c < 0.78f ? "STRONG" : "FULL"; };
             auto clock = [](double sec, char* out, size_t n) { const int t = (int)std::lround(std::max(0.0, sec)); snprintf(out, n, "%d:%02d", t / 60, t % 60); };
             const float c = curveAt(pt), slope = curveAt(std::min(1.0f, pt + 0.01f)) - curveAt(std::max(0.0f, pt - 0.01f));
-            char l1[80], l2[120], ta[16], tb[16];
+            char l1[80], l2[120], tb[16];
             snprintf(l1, sizeof l1, "%s%s", word(c), slope > 0.004f ? ", RISING" : slope < -0.004f ? ", FALLING" : "");
             l2[0] = 0;
-            if (started && prevPt >= 0) { clock((pt - gCurve[prevPt].x) * len, ta, sizeof ta); snprintf(l2, sizeof l2, "left %s %s ago", word(gCurve[prevPt].y), ta); }
             if (nextPt >= 0) { clock((gCurve[nextPt].x - pt) * len, tb, sizeof tb); snprintf(l2 + strlen(l2), sizeof l2 - strlen(l2), "%s%s in %s", l2[0] ? "   \xC2\xB7   " : "", word(gCurve[nextPt].y), tb); }
             else snprintf(l2 + strlen(l2), sizeof l2 - strlen(l2), "%sthe end", l2[0] ? "   \xC2\xB7   " : "");
             for (char* ch2 = l2; *ch2; ch2++) if (*ch2 >= 'A' && *ch2 <= 'Z') *ch2 = (char)(*ch2 + 32);
@@ -8245,11 +8908,9 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                 if (hv) ImGui::SetTooltip(i ? "pick it up from here: the journey climbs over the next moments.\nClick again for more." : "bring it down from here. Keep clicking to take it all the way to near silence.");
             }
         }
-        y += 40 + 14;
+        y += more ? 40 + (tight ? 6.0f : 14.0f) : 22.0f;
         spaced(ImVec2(x0, y + 4), K(0.9f), "INSTRUMENTS", 13.0f, 2.8f);
-        if (gMagenta.mrt3()) {
-            spaced(ImVec2(x0 + iw - 96, y + 4), P(225), "MRT3", 12.0f, 1.6f);
-        } else {
+        if (!gMagenta.mrt3()) {      // (which model it is: the tag on the soundwave, above)
             static const char* kNote[12] = {"C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"};
             char lt[40];
             if (gMagenta.key < 0) snprintf(lt, sizeof lt, "ANY KEY"); else { snprintf(lt, sizeof lt, "%s %s", kNote[gMagenta.key], MagentaSrc::modeName(gMagenta.mode)); for (char* c = lt; *c; c++) *c = (char)toupper(*c); }
@@ -8304,22 +8965,25 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
             if (ImGui::IsItemHovered()) ImGui::SetTooltip(freeK < 0 ? "five instruments is the most: remove one first" : "add an instrument, or build a new one");
             if (ImGui::BeginPopup("##caddp")) { if (addK >= 0) soundMenu(addK, true); ImGui::EndPopup(); }
         }
-        y += 32;
-        const float kr = 25.0f, knobsY = b.y - 22 - 28 - 2 * kr;     // the knobs sit at the foot of the card
-        const float rh = std::min(40.0f, std::max(26.0f, (knobsY - 34 - y) / 5.0f - 5.0f));
+        y += tight ? 30 : 32;
+        // Cue sits at the foot of the card: its field, then two lines (three when there is room) of what it did
+        const float cueLH = 17.0f, footTop = b.y - footPad - 39 - 2 * cueLH - 4;
+        const float rh = std::min(40.0f, std::max(24.0f, (footTop - y) / 5.0f - rowGap));
         static const char* kPlayTag[MagentaSrc::kPlay] = {"", "TOUCH", "WAVES"};
-        int shown = 0;
-        for (int k = 0; k < NI; k++) {
-            if (!used(k)) continue;
+        int shown = 0; int ord[16], no = 0; for (int z = 0; z < 5; z++) { const int k = chanSlot(z); if (k >= 0 && k < NI && used(k)) ord[no++] = k; } for (int k = 0; k < NI && no < 16; k++) if (used(k) && std::find(ord, ord + no, k) == ord + no) ord[no++] = k;      // head first, feet last, like the canvas
+        for (int oi = 0; oi < no; oi++) { const int k = ord[oi];
             MagentaSrc::Slot& s = gMagenta.slots[k];
             ImGui::PushID(700 + k);
-            const ImVec2 r0(x0 - 10, y), r1(x0 + iw + 10, y + rh);
+            const ImVec2 r0(x0, y), r1(x0 + iw, y + rh); const bool rowOver = ImGui::IsMouseHoveringRect(r0, r1);
             const bool pick = k == gMagPick;
-            dl->AddRectFilled(r0, r1, pick ? P(46) : IM_COL32(255, 255, 255, 11), 12);
-            if (!pick) dl->AddRect(r0, r1, kLine, 12);
-            const float my = y + rh / 2, ink = s.leaving ? 0.35f : 0.96f;
-            const float bx = r1.x - 6 - 30, sw = std::min(92.0f, iw * 0.26f), sx = bx - 14 - sw;
-            const std::string title = titleOf(s);
+            // the one that leads is lit in its own colour, one that rests is dim: the same as on the timeline
+            const bool seat = bandLive && gBand.p[k].here && !s.leaving, leads = seat && !gBand.personLeads() && gBand.leader() == k, rests = seat && gBand.p[k].part == AgentBand::Rest;
+            if (leads) dl->AddRectFilled(ImVec2(r0.x - 10, r0.y), ImVec2(r1.x + 6, r1.y), layerCol(k, 60), 12);
+            if (shown) dl->AddLine(ImVec2(x0, y - rowGap / 2), ImVec2(x0 + iw, y - rowGap / 2), K(0.06f), 1);
+            dl->AddCircleFilled(ImVec2(x0 + 4, y + rh / 2), 3.5f, layerCol(k, s.leaving ? 90 : 255), 16);
+            const float my = y + rh / 2, ink = s.leaving ? 0.35f : rests ? 0.45f : 0.96f;
+            const float bx = r1.x - 24, sw = std::min(92.0f, iw * 0.26f), sx = bx - 14 - sw;
+            const std::string title = calmName(k);
             ImGui::SetCursorScreenPos(r0);
             ImGui::InvisibleButton("##row", ImVec2(sx - 14 - r0.x, rh));
             if (ImGui::IsItemClicked(0)) { if (pick) ImGui::OpenPopup("##snd"); else gMagPick = k; }
@@ -8332,39 +8996,49 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
             }
             const float tagW = s.play ? spacedW(kPlayTag[s.play], 11.0f, 1.2f) + 10 : 0;
             dl->PushClipRect(r0, ImVec2(sx - 14 - tagW, r1.y), true);
-            text(ImVec2(x0 + 4, my - 7.0f), K(ink), title.c_str(), 14.0f);
+            text(ImVec2(x0 + 18, my - 8.0f), K(ink), title.c_str(), 15.0f);
             dl->PopClipRect();
             if (s.play) spaced(ImVec2(sx - 14 - tagW + 4, my - 6), P(230), kPlayTag[s.play], 11.0f, 1.2f);
             // what of it is in the music right now (a TOUCH or WAVES instrument comes and goes)
-            if (playing && s.w > 0.005f) dl->AddRectFilled(ImVec2(sx, my + 9), ImVec2(sx + sw * clamp01(s.w * gMagenta.playGain(k)), my + 11), P(200), 1.0f);
+            if (playing && s.play && s.w > 0.005f) dl->AddRectFilled(ImVec2(sx, my + 9), ImVec2(sx + sw * clamp01(s.w * gMagenta.playGain(k)), my + 11), P(200), 1.0f);
             float v = s.target;
             if (slider("##lvl", ImVec2(sx, my), sw, &v, s.leaving) && !s.leaving) composerWeight(k, v);
-            if (ImGui::IsItemHovered() || ImGui::IsItemActive())
-                ImGui::SetTooltip("Style weight %.0f%%. Guides the next music. All weights at zero keep the last blend.\nBlue shows the weight after TOUCH or WAVES. Use a loop fader to change recorded volume.", 100 * s.target);
             if (ImGui::IsItemDeactivated()) gMagenta.save();
             ImGui::SetCursorScreenPos(ImVec2(bx, my - 15));
             if (ImGui::InvisibleButton("##more", ImVec2(30, 30))) { gShapeOpen = gShapeOpen == k ? -1 : k; gMagPick = k; }
             const bool mh = ImGui::IsItemHovered(), open = gShapeOpen == k;
-            dl->AddCircleFilled(ImVec2(bx + 15, my), 15, open ? K(1) : IM_COL32(255, 255, 255, mh ? 30 : 14), 32);
+            if (open || mh) dl->AddCircleFilled(ImVec2(bx + 15, my), 14, open ? K(1) : IM_COL32(255, 255, 255, 30), 32); (void)rowOver;
             if (!open) dl->AddCircle(ImVec2(bx + 15, my), 15, kLine, 32);
             for (int d = -1; d <= 1; d++) dl->AddCircleFilled(ImVec2(bx + 15 + d * 5.5f, my), 1.7f, open ? kWhite : K(0.9f), 8);
             if (mh) ImGui::SetTooltip("open this instrument: what it is made of, how it is played, when it sounds, its shape");
-            if (ImGui::BeginPopup("##snd")) { soundMenu(k, false); ImGui::EndPopup(); }
+            if (ImGui::BeginPopup("##snd")) {
+                if (gBand.on && gBand.p[k].here) {
+                    AgentBand::Player& q = gBand.p[k];
+                    ImGui::TextDisabled("TAKING TURNS");
+                    if (ImGui::MenuItem("Lead next", nullptr, false, bandLive && q.ask != AgentBand::SitOut)) gBand.callLead(k);
+                    if (ImGui::MenuItem("Takes its turn", nullptr, q.ask == 0)) q.ask = 0;
+                    if (ImGui::MenuItem("Always plays", nullptr, q.ask == 1)) q.ask = 1;
+                    if (ImGui::MenuItem("Sits out", nullptr, q.ask == 2)) q.ask = 2;
+                    ImGui::Separator();
+                }
+                soundMenu(k, false); ImGui::EndPopup(); }
             ImGui::PopID();
-            y += rh + 5; shown++;
+            y += rh + rowGap; shown++;
         }
+        { const char* mt = more ? "Less" : "More"; const float mw = textW(mt, 13.0f); const ImVec2 q(x0 + iw - mw, b.y - 30); ImGui::SetCursorScreenPos(ImVec2(q.x - 10, q.y - 8)); if (ImGui::InvisibleButton("##cmore", ImVec2(mw + 20, 30))) more = !more; text(q, K(ImGui::IsItemHovered() ? 1.0f : 0.5f), mt, 13.0f); }
         if (!shown) text(ImVec2(x0, y + 8), K(0.45f), "press + to add the first instrument", 14.0f);
 #if defined(__APPLE__) && defined(__arm64__)
-        if (gMagenta.mrt3()) {
-            const float cy = b.y - 74;
-            const bool compact = y + 15 > cy;
+        {   // Cue works the same controls in MRT2 and MRT3: it is drawn for both
+            const float lh = cueLineH();
+            const int lines = std::min(3, (int)std::floor((b.y - footPad - 39 - (y + 2)) / lh));
+            const bool compact = lines < 1;      // a very short window: Cue opens from a button instead
             if (compact) {
                 ImGui::SetCursorScreenPos(ImVec2(x0, b.y - 42));
                 if (ImGui::Button("Cue music")) ImGui::OpenPopup("##cuePopup");
             }
             if (!compact || ImGui::BeginPopup("##cuePopup")) {
-                if (!compact) ImGui::SetCursorScreenPos(ImVec2(x0, cy));
-                drawCueField(iw);
+                if (!compact) ImGui::SetCursorScreenPos(ImVec2(x0, b.y - footPad - 39 - lines * lh));
+                drawCueField(compact ? 320.0f : iw, compact ? 3 : lines);
                 if (compact) ImGui::EndPopup();
             }
             pollMusicCue();
@@ -8383,10 +9057,112 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
             lv[z] += (t - lv[z]) * (t > lv[z] ? 0.5f : 0.08f);
         }
     }
+    // ── the score: who plays when, and what is coming ──
+    auto drawScore = [&](ImVec2 p0, ImVec2 p1, ImVec2 cen, float bedR, bool playing) {
+        const double len = std::max(1.0, pieceLen()); const float now = (float)(gPieceT / len);
+        auto clk = [](double sec, char* o, size_t z) { const int t = (int)std::max(0.0, sec); snprintf(o, z, "%d:%02d", t / 60, t % 60); };
+        const auto& ev = upcoming();
+        auto nextLine = [&](size_t i, char* o, size_t z) { if (i >= ev.size()) { o[0] = 0; return; } char c[16]; clk((ev[i].t - now) * len, c, sizeof c); snprintf(o, z, "%s  in %s", ev[i].what, c); };
+        const bool room = p1.y - p0.y > 60.0f && gShapeOpen < 0;
+        if (gShapeOpen >= 0) return;                        // the instrument's own panel has the middle of the page
+        char l1[128], l2[128]; nextLine(0, l1, sizeof l1); nextLine(1, l2, sizeof l2);
+        if (!room) return;
+        const bool ahead = gScoreView == 2 || (gScoreView == 0 && playing);
+        {   // one switch and one menu: the instruments take turns, and everything else about the timeline
+            const float py = p0.y - 8, tw = textW("Take turns", 13.0f); static float kn = 1;
+            const ImVec2 mc(p1.x - 12, py + 11), sp(p1.x - 24 - 14 - 36, py + 1);
+            ImGui::SetCursorScreenPos(ImVec2(sp.x - tw - 14, py - 6));
+            if (ImGui::InvisibleButton("##scturns", ImVec2(tw + 14 + 42, 34))) { gBand.on = !gBand.on; saveLive(); }
+            const bool hv = ImGui::IsItemHovered();
+            if (hv) ImGui::SetTooltip(gBand.on ? "one instrument leads while the others support or rest.\nClick: they all play all the time" : "click: the instruments take turns leading");
+            kn += ((gBand.on ? 1.0f : 0.0f) - kn) * std::min(1.0f, io.DeltaTime * 14);
+            text(ImVec2(sp.x - tw - 10, py + 4), K(hv ? 0.95f : 0.7f), "Take turns", 13.0f);
+            dl->AddRectFilled(sp, ImVec2(sp.x + 36, sp.y + 20), K(0.16f), 10); dl->AddRectFilled(sp, ImVec2(sp.x + 36, sp.y + 20), P((int)(255 * kn)), 10);
+            dl->AddCircleFilled(ImVec2(sp.x + 10 + 16 * kn, sp.y + 10), 8.0f, IM_COL32(255, 255, 255, 255), 28);
+            ImGui::SetCursorScreenPos(ImVec2(mc.x - 14, mc.y - 16));
+            if (ImGui::InvisibleButton("##scmore", ImVec2(28, 32))) ImGui::OpenPopup("##scmenu");
+            { static bool shot = getenv("AVA_CREATE_MENU") != nullptr; if (shot) { shot = false; ImGui::OpenPopup("##scmenu"); } }      // screenshots
+            const bool mh = ImGui::IsItemHovered();
+            dl->AddCircleFilled(mc, 12, IM_COL32(255, 255, 255, mh ? 34 : 16), 28);
+            for (int d = -1; d <= 1; d++) dl->AddCircleFilled(ImVec2(mc.x + d * 4.8f, mc.y), 1.5f, K(0.9f), 8);
+            if (mh) ImGui::SetTooltip("the whole piece, a circle, loop, and how the turns go");
+            if (ImGui::BeginPopup("##scmenu")) {
+#include "score_menu.inc"
+                ImGui::EndPopup();
+            }
+        }
+        // lanes. t0 .. t1 = the stretch of the piece that is shown
+        const float t0 = ahead ? now - (float)(12.0 / len) : 0.0f, t1 = ahead ? now + (float)(120.0 / len) : 1.0f;
+        const float W3 = p1.x - p0.x; auto X = [&](float t) { return p0.x + (t - t0) / (t1 - t0) * W3; };
+        {   // who leads now, and the one thing that comes next
+            const float xe = p1.x - 190; float nx = p0.x; const int l = bandLive ? gBand.leader() : -1;
+            std::string nowS = !bandLive ? "" : gBand.personLeads() ? "You lead" : l >= 0 ? calmName(l) + (gBand.answering >= 0 ? " answers" : " leads") : "All together";
+            dl->PushClipRect(ImVec2(p0.x, p0.y - 8), ImVec2(xe, p0.y + 16), true);
+            if (!nowS.empty()) {
+                if (l >= 0 && !gBand.personLeads()) { dl->AddCircleFilled(ImVec2(nx + 5, p0.y + 5), 5, layerCol(l, 255), 24); nx += 18; }
+                text(ImVec2(nx, p0.y - 3), K(0.96f), nowS.c_str(), 15.0f); nx += textW(nowS.c_str(), 15.0f) + 18;
+            }
+            const std::string nextS = std::string("Next: ") + l1;
+            if (nx + textW(nextS.c_str(), 13.0f) <= xe) text(ImVec2(nx, p0.y - 2), K(0.55f), nextS.c_str(), 13.0f);      // whole or not at all
+            dl->PopClipRect();
+        }
+        const float y0 = p0.y + 20, y1 = p1.y; int nl = 0; for (int k = 0; k < NI; k++) nl += used(k);
+        dl->PushClipRect(ImVec2(p0.x, y0 - 2), ImVec2(p1.x, y1 + 2), true);
+        for (int i = 0; i < 120; i++) {         // the journey behind them
+            const float a = t0 + (t1 - t0) * i / 120.0f, b2 = t0 + (t1 - t0) * (i + 1) / 120.0f; if (b2 < 0 || a > 1) continue;
+            dl->AddRectFilled(ImVec2(X(a), y1 - (y1 - y0) * curveHeard(clamp01(a))), ImVec2(X(b2), y1), P(a < now ? 16 : 34));
+        }
+        const float lh = std::min(13.0f, (y1 - y0) / std::max(1, nl)); float ly = y0;
+        for (int k = 0; k < NI; k++) if (used(k)) {
+            MagentaSrc::Slot& q = gMagenta.slots[k]; const float xa = std::max(p0.x - 20, X(q.from)), xb = std::min(p1.x + 20, X(q.to)), fd = (X(gMagenta.pieceFade) - X(0));
+            if (xb > xa) {
+                const int al = (int)(215 * (0.22f + 0.78f * std::min(1.0f, q.target * 2.5f)));      // a sound turned down is faint here too
+                const ImU32 c1 = layerCol(k, al), c0 = layerCol(k, al / 6); const float f = std::min(fd, (xb - xa) / 2);
+                const float la = q.from > 0.002f ? xa + f : xa, lb = q.to < 0.998f ? xb - f : xb, ya = ly + 1, yb = ly + lh - 1;
+                if (la > xa) dl->AddRectFilledMultiColor(ImVec2(xa, ya), ImVec2(la, yb), c0, c1, c1, c0);
+                dl->AddRectFilled(ImVec2(la, ya), ImVec2(lb, yb), c1);
+                if (lb < xb) dl->AddRectFilledMultiColor(ImVec2(lb, ya), ImVec2(xb, yb), c1, c0, c0, c1);
+                const float xn = X(now); if (xn > xa) dl->AddRectFilled(ImVec2(xa, ya), ImVec2(std::min(xn, xb), yb), IM_COL32(0, 0, 0, 110));
+            }
+            if (bandLive) for (const BandSpan& s : bandSpans()) if (s.slot == k && s.part != AgentBand::Lead) {      // bright leads, dim supports, empty rests
+                const float ba = std::max(X(std::max(now, s.t0)), xa), bb = std::min(X(s.t1), xb); if (bb <= ba) continue;
+                dl->AddRectFilled(ImVec2(ba, ly), ImVec2(bb, ly + lh), s.part == AgentBand::Rest ? IM_COL32(5, 5, 6, 225) : IM_COL32(5, 5, 6, 150));
+            }
+            if (bandLive) {      // further on than the turns are written: nobody leads there yet
+                float te = now; for (const BandSpan& s : bandSpans()) te = std::max(te, s.t1);
+                const float ba = std::max(X(te), xa); if (ba < xb) dl->AddRectFilled(ImVec2(ba, ly), ImVec2(xb, ly + lh), IM_COL32(5, 5, 6, 150));
+            }
+            // drag an end to say when it comes in or goes out; drag the middle to move it
+            ImGui::PushID(7700 + k); static float g0 = 0, g1 = 0;
+            for (int e = 0; e < 3; e++) {
+                const float hx = e == 0 ? X(q.from) : e == 1 ? X(q.to) : 0;
+                ImVec2 bp, bs; if (e < 2) { const float hc = std::min(p1.x - 6, std::max(p0.x + 6, hx)); if (std::fabs(hc - hx) > 12) continue; bp = ImVec2(hc - 6, ly); bs = ImVec2(12, lh); }
+                else { if (xb - xa < 14) continue; const float ba = std::max(p0.x, xa), bb = std::min(p1.x, xb); if (bb - ba < 2) continue; bp = ImVec2(ba, ly); bs = ImVec2(bb - ba, lh); }
+                ImGui::SetCursorScreenPos(bp); ImGui::InvisibleButton(e == 0 ? "##in" : e == 1 ? "##out" : "##mv", bs);
+                if (ImGui::IsItemActivated()) { g0 = q.from; g1 = q.to; gMagPick = k; }
+                const bool ac = ImGui::IsItemActive(), hv = ImGui::IsItemHovered();
+                if (ac) { const float d = ImGui::GetMouseDragDelta(0, 0).x / W3 * (t1 - t0);
+                    if (e == 0) { q.from = std::min(q.to - 0.03f, std::max(0.0f, g0 + d)); if (q.from < 0.008f) q.from = 0; }
+                    else if (e == 1) { q.to = std::max(q.from + 0.03f, std::min(1.0f, g1 + d)); if (q.to > 0.992f) q.to = 1; }
+                    else if (g0 > 0.002f || g1 < 0.998f) { const float dd = std::min(1.0f - g1, std::max(-g0, d)); q.from = g0 + dd; q.to = g1 + dd; } }
+                if (ImGui::IsItemDeactivated()) gMagenta.save();
+                if ((ac || hv) && e < 2) { ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW); dl->AddRectFilled(ImVec2(bp.x + 5, ly), ImVec2(bp.x + 8, ly + lh), K(1)); }
+                if (ac || hv) { char a1[16], a2[16]; clk(q.from * len, a1, sizeof a1); clk(q.to * len, a2, sizeof a2); ImGui::SetTooltip("%s   %s to %s", calmName(k).c_str(), a1, a2); }
+            }
+            ImGui::PopID();
+            ly += lh;
+        }
+        dl->AddLine(ImVec2(X(now), y0 - 2), ImVec2(X(now), y1 + 2), K(1), 1.5f);
+        dl->PopClipRect();
+    };
     auto zoneCol = [&](int z, float t, int a = 255) { (void)z; return IM_COL32((int)(34 + (120 - 34) * t), (int)(34 + (190 - 34) * t), (int)(38 + (255 - 38) * t), a); };
     auto zoneOn = [&](int z) { return !gZoneMute[z] && (gZoneSolo < 0 || gZoneSolo == z); };
+    drawScore(ImVec2(M + LW + 28, C.y + sh.R * 0.87f + 14), ImVec2(W_ - M - RW - 28, H_ - 78), C, sh.R * 0.87f, playing);
     if (gShapeOpen < 0) {
-        drawOctagon(dl, C, sh.R);
+        { gBedCore = false; drawOctagon(dl, C, sh.R); gBedCore = true; }      // the same glass as on every other page
+        { canvasStep(std::min(io.DeltaTime, 0.1f), playing && !gCvBody, false); float mc[3], lvl = 0; const float R1 = sh.R * 0.88f, sz = R1 * 0.60f; const GLuint t = canvasCore(170, std::max(1.0f, io.DisplayFramebufferScale.x), mc, lvl);
+          for (int g = 12; g > 0; g--) dl->AddCircleFilled(C, R1 * (0.16f + 0.0145f * g), IM_COL32(4, 4, 9, 70), 64); for (int g = 12; g > 0; g--) dl->AddCircleFilled(C, R1 * (0.06f + 0.024f * g), ImGui::ColorConvertFloat4ToU32(ImVec4(mc[0], mc[1], mc[2], 0.008f + 0.020f * lvl)), 64);
+          if (t) { dl->AddCallback([](const ImDrawList*, const ImDrawCmd*) { glBlendFunc(GL_SRC_ALPHA, GL_ONE); }, nullptr); dl->AddImage((ImTextureID)(intptr_t)t, ImVec2(C.x - sz / 2, C.y - sz / 2), ImVec2(C.x + sz / 2, C.y + sz / 2), ImVec2(0, 1), ImVec2(1, 0)); dl->AddCallback(ImDrawCallback_ResetRenderState, nullptr); } }
     } else {
         // ── one instrument, opened: what it is made of, how it is played, when it sounds, its shape ──
         const int ks = gShapeOpen;
@@ -8433,8 +9209,8 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                 char id[16]; snprintf(id, sizeof id, "##pl%d", i);
                 if (ImGui::InvisibleButton(id, ImVec2(pw, ph)) && can) { s.artic = s.artic == i ? -1 : i; gMagenta.save(); }
                 const bool on = s.artic == i, hv = ImGui::IsItemHovered();
-                dl->AddRectFilled(p, ImVec2(p.x + pw, p.y + ph), on ? K(1) : K(hv ? 0.09f : 0.045f), ph / 2);
-                spacedC(ImVec2(p.x + pw / 2, p.y + ph / 2), on ? kWhite : K(can ? 0.92f : 0.35f), kPlayed[i], 13.0f, 2.0f);
+                dl->AddRectFilled(p, ImVec2(p.x + pw, p.y + ph), K(0), ph / 2); artChoice(dl, p, ImVec2(p.x + pw, p.y + ph), on, hv, ph / 2);
+                spacedC(ImVec2(p.x + pw / 2, p.y + ph / 2), on ? artInk(true) : K(can ? 0.92f : 0.35f), kPlayed[i], 13.0f, 2.0f);
                 if (hv) ImGui::SetTooltip(can ? "how the instrument is played. Click again to let it play as it comes." : "a sound described in your own words plays as it comes");
             }
         }
@@ -8443,7 +9219,17 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
         const ImVec2 sc(std::floor((lx0 + rx) / 2), midY + 2);
         const float Rs = std::min((rx - (lx0)) / 2 - 16, (chd - headH - footH) / 2 - 8) / 1.5f;
         {   // the instrument's shape as a solid form, standing in the sound space (a dotted plane and its three directions)
-            const float cva = std::cos(-0.62f), sva = std::sin(-0.62f), cvb = std::cos(-gMagenta.viewTilt), svb = std::sin(-gMagenta.viewTilt);
+            {   // the panel always opens looking straight down on the grid: the square you can move in, flat and whole
+                static int wasOpen = -1;
+                if (wasOpen < 0 && gShapeOpen >= 0) { gGridViewTurn = 0; gMagenta.viewTilt = 1.5708f; gMagenta.viewDepth = 60.0f; }
+                wasOpen = gShapeOpen;
+            }
+            {   // screenshot hook (with AVA_SHOT): AVA_GRID_VIEW=above | front
+                static bool once = false;
+                if (!once) { once = true; if (const char* e = getenv("AVA_GRID_VIEW")) { gGridViewTurn = 0; gMagenta.viewTilt = e[0] == 'f' ? 0.0f : 1.5708f; gMagenta.viewDepth = 60.0f; } }
+            }
+            // the eye: turned round the grid (gGridViewTurn) and lifted over it (viewTilt: 0 = level with it, a quarter turn = straight down on it)
+            const float cva = std::cos(gGridViewTurn), sva = std::sin(gGridViewTurn), cvb = std::cos(-gMagenta.viewTilt), svb = std::sin(-gMagenta.viewTilt);
             const float V[9] = {cva, 0, sva, svb * sva, cvb, -svb * cva, -cvb * sva, svb, cvb * cva};
             auto view = [&](const float* p, float* o) { o[0] = V[0] * p[0] + V[1] * p[1] + V[2] * p[2]; o[1] = V[3] * p[0] + V[4] * p[1] + V[5] * p[2]; o[2] = V[6] * p[0] + V[7] * p[1] + V[8] * p[2]; };
             const float Dp = gMagenta.viewDepth;      // how far the eye is: what is nearer is drawn larger
@@ -8496,7 +9282,7 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                         for (float& q2 : nn) q2 *= sgn;
                         const float diff = std::max(0.0f, nn[0] * Lx + nn[1] * Ly + nn[2] * Lz), rim = std::pow(1.0f - std::min(1.0f, std::fabs(nn[2])), 3.0f);
                         const float sh2 = (0.14f + 0.86f * diff) * (0.58f + 0.42f * std::min(1.0f, o.r * 1.4f)), hl = std::pow(diff, 16.0f) * 0.5f + rim * 0.28f;
-                        scol[(size_t)it * NP + ip] = IM_COL32((int)std::min(255.0f, 12 + (120 - 12) * sh2 + 255 * hl), (int)std::min(255.0f, 22 + (190 - 22) * sh2 + 255 * hl), (int)std::min(255.0f, 44 + (255 - 44) * sh2 + 255 * hl), alpha);
+                        scol[(size_t)it * NP + ip] = shadeCol(slot, sh2, hl, alpha);
                     }
                 for (int it = 0; it < NT; it++)
                     for (int ip = 0; ip < NP; ip++) {
@@ -8546,15 +9332,100 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                 spaced(ImVec2(bp.x + 11, bp.y + 6), gBuildOpen ? kWhite : K(0.8f), "BUILD", 10.5f, 1.4f);
                 if (bh) ImGui::SetTooltip(gBuildOpen ? "fold the builder away" : "build the instrument: how it is played, a second sound melted in, when it sounds, and keeping it");
             }
+            {   // RANGE: the instrument's part. Its role, the notes it keeps between, its own note, how much it plays, and the box it travels in
+                const float gridW = spacedW("GRID", 10.5f, 1.4f) + 22, fw0 = spacedW("FEEL", 10.5f, 1.4f) + 22, rw = spacedW("RANGE", 10.5f, 1.4f) + 22;
+                const ImVec2 rp(lx0 + 14 + buildW + 8 + (gShView == 0 ? gridW + 8 : 0) + fw0 + 8, a.y + headH + 2);
+                static const char* kNn[12] = {"C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"};
+                auto nn = [&](int n, char* o, size_t z) { snprintf(o, z, "%s%d", kNn[((n % 12) + 12) % 12], n / 12 - 1); };
+                const bool set = s.role >= 0 || s.lo > 24 || s.hi < 96 || s.home >= 0 || s.dens != 0 || s.span[0] > 0 || s.span[1] > 0 || s.span[2] > 0;
+                ImGui::SetCursorScreenPos(rp);
+                static bool rangeHook = getenv("AVA_CREATE_RANGE") != nullptr;
+                if (ImGui::InvisibleButton("##rangeset", ImVec2(rw, 24)) || rangeHook) { rangeHook = false; ImGui::OpenPopup("##rangep"); }
+                const bool rh = ImGui::IsItemHovered();
+                dl->AddRectFilled(rp, ImVec2(rp.x + rw, rp.y + 24), set ? K(rh ? 0.9f : 1.0f) : IM_COL32(255, 255, 255, rh ? 34 : 16), 12);
+                if (!set) dl->AddRect(rp, ImVec2(rp.x + rw, rp.y + 24), kLine, 12);
+                spaced(ImVec2(rp.x + 11, rp.y + 6), set ? kWhite : K(0.8f), "RANGE", 10.5f, 1.4f);
+                if (rh) ImGui::SetTooltip("this instrument's part: its role, the notes it keeps between, a note of its own,\nhow much it plays, and the range it travels in on the grid");
+                ImGui::SetNextWindowPos(ImVec2(rp.x, rp.y + 30), ImGuiCond_Appearing);
+                if (ImGui::BeginPopup("##rangep")) {
+                    bool ch = false;
+                    ImGui::TextDisabled("ITS ROLE");
+                    for (int r = -1; r < MagentaSrc::kRoles; r++) {
+                        if (r >= 0 && r != 3) ImGui::SameLine();
+                        const bool on = s.role == r;
+                        if (on) ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(120, 190, 255, 150));
+                        char id[24]; snprintf(id, sizeof id, "%s##role%d", MagentaSrc::roleName(r), r);
+                        if (ImGui::SmallButton(id)) { s.role = r; ch = true; }
+                        if (on) ImGui::PopStyleColor();
+                    }
+                    ImGui::Separator();
+                    ImGui::TextDisabled("THE NOTES IT KEEPS BETWEEN");
+                    char a1[8], a2[8]; nn(s.lo, a1, sizeof a1); nn(s.hi, a2, sizeof a2);
+                    ImGui::SetNextItemWidth(240);
+                    if (ImGui::DragIntRange2("##notes", &s.lo, &s.hi, 0.25f, 24, 96, a1, a2)) { s.lo = std::min(95, std::max(24, s.lo)); s.hi = std::min(96, std::max(s.lo + 1, s.hi)); if (s.home >= 0) s.home = std::min(s.hi, std::max(s.lo, s.home)); }
+                    ch |= ImGui::IsItemDeactivatedAfterEdit();
+                    ImGui::SameLine(); ImGui::TextDisabled(s.lo <= 24 && s.hi >= 96 ? "no limit" : s.hi <= 52 ? "low: felt on the bed" : s.lo >= 60 ? "high: heard, not felt" : "");
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("C1 is 33 Hz and C2 is 65 Hz: the bed's rings play 10 to 80 Hz, so a part kept under about C3 is one you feel");
+                    bool own = s.home >= 0;
+                    if (ImGui::Checkbox("holds a note of its own", &own)) { s.home = own ? std::min(s.hi, std::max(s.lo, gMagenta.key >= 0 ? 36 + gMagenta.key : 36)) : -1; ch = true; }
+                    if (own) {
+                        char hn[8]; nn(s.home, hn, sizeof hn);
+                        ImGui::SameLine(); ImGui::SetNextItemWidth(110);
+                        ImGui::SliderInt("##home", &s.home, s.lo, s.hi, hn);
+                        ch |= ImGui::IsItemDeactivatedAfterEdit();
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("this note is held for the model whenever this instrument sounds, like a key held down:\nthe music is built on it. The one control here that is a real note, not a lean.");
+                    }
+                    ImGui::Separator();
+                    ImGui::TextDisabled("HOW MUCH IT PLAYS");
+                    ImGui::SetNextItemWidth(240);
+                    ImGui::SliderFloat("##dens", &s.dens, -1.0f, 1.0f, s.dens < -0.33f ? "a note now and then" : s.dens > 0.33f ? "busy" : "as it comes");
+                    ch |= ImGui::IsItemDeactivatedAfterEdit();
+                    ImGui::Separator();
+                    ImGui::TextDisabled("ITS RANGE ON THE GRID  (option-drag on the grid draws it)");
+                    static const char* kAx[3] = {"soft / intense", "still / moving", "close / vast"};
+                    for (int ax = 0; ax < 3; ax++) {
+                        ImGui::SetNextItemWidth(240);
+                        char id[32]; snprintf(id, sizeof id, "%s##span%d", kAx[ax], ax);
+                        ImGui::SliderFloat(id, &s.span[ax], 0.0f, 1.0f, s.span[ax] < 0.004f ? "stays put" : "%.2f each way");
+                        ch |= ImGui::IsItemDeactivatedAfterEdit();
+                    }
+                    ImGui::SetNextItemWidth(240);
+                    ImGui::SliderFloat("one crossing (s)", &s.roam, 3.0f, 300.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
+                    ch |= ImGui::IsItemDeactivatedAfterEdit();
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("how long the sound takes to travel across its range and back: short is a ripple, long is a tide");
+                    ImGui::Separator();
+                    if (!gMagenta.ranges()) ImGui::TextDisabled("role, notes and how much it plays need range.f32 and role.f32\n(tools/make_sound_axes.py): they are not installed");
+                    else if (!can) ImGui::TextDisabled("a sound typed in your own words plays as it comes: only its own note applies");
+                    else ImGui::TextDisabled("The model plays one mix, so role, notes and how much\nare leans on its style, not locks. Its own note is held for real.");
+                    if (ImGui::SmallButton("Back to free")) { s.role = -1; s.lo = 24; s.hi = 96; s.home = -1; s.dens = 0; s.span[0] = s.span[1] = s.span[2] = 0; s.roam = 24; ch = true; }
+                    if (ch) gMagenta.save();
+                    ImGui::EndPopup();
+                }
+            }
+            if (gShView == 0) {   // TOP / FRONT: the two flat views of the grid, one click each
+                static const char* kVw[2] = {"TOP", "FRONT"};
+                float vx = lx0 + 14; const float vy = b.y - footH - 30;
+                for (int i = 0; i < 2; i++) {
+                    const float w1 = spacedW(kVw[i], 10.5f, 1.4f) + 22;
+                    const bool on = std::fabs(gGridViewTurn) < 0.01f && std::fabs(gMagenta.viewTilt - (i ? 0.0f : 1.5708f)) < 0.01f;
+                    ImGui::SetCursorScreenPos(ImVec2(vx, vy));
+                    char id[16]; snprintf(id, sizeof id, "##vw%d", i);
+                    if (ImGui::InvisibleButton(id, ImVec2(w1, 24))) { gGridViewTurn = 0; gMagenta.viewTilt = i ? 0.0f : 1.5708f; gMagenta.viewDepth = 60.0f; gMagenta.save(); }
+                    const bool hv = ImGui::IsItemHovered();
+                    artChoice(dl, ImVec2(vx, vy), ImVec2(vx + w1, vy + 24), on, hv, 12);
+                    spaced(ImVec2(vx + 11, vy + 6), artInk(on, hv), kVw[i], 10.5f, 1.4f);
+                    if (hv) ImGui::SetTooltip(i ? "from the front: SOFT left, INTENSE right, STILL down, MOVING up" : "from above: SOFT left, INTENSE right, CLOSE near, VAST far");
+                    vx += w1 + 8;
+                }
+            }
             {   // FEEL: the bed feels this form. The body lies down one side of it; turning walks it round to another side
                 const float gridW = spacedW("GRID", 10.5f, 1.4f) + 22, fw = spacedW("FEEL", 10.5f, 1.4f) + 22;
                 const ImVec2 fp(lx0 + 14 + buildW + 8 + (gShView == 0 ? gridW + 8 : 0), a.y + headH + 2);
                 ImGui::SetCursorScreenPos(fp);
                 if (ImGui::InvisibleButton("##feelset", ImVec2(fw, 24))) ImGui::OpenPopup("##feelp");
                 const bool fh = ImGui::IsItemHovered(), fon = gMagenta.feel;
-                dl->AddRectFilled(fp, ImVec2(fp.x + fw, fp.y + 24), fon ? K(fh ? 0.9f : 1.0f) : IM_COL32(255, 255, 255, fh ? 34 : 16), 12);
-                if (!fon) dl->AddRect(fp, ImVec2(fp.x + fw, fp.y + 24), kLine, 12);
-                spaced(ImVec2(fp.x + 11, fp.y + 6), fon ? kWhite : K(0.8f), "FEEL", 10.5f, 1.4f);
+                artChoice(dl, fp, ImVec2(fp.x + fw, fp.y + 24), fon, fh, 12);
+                spaced(ImVec2(fp.x + 11, fp.y + 6), artInk(fon, fh), "FEEL", 10.5f, 1.4f);
                 if (fh) ImGui::SetTooltip("feel this form on the bed: the body lies down one side of it, head at the top, feet at the bottom,\nand every zone is as strong as the form reaches towards it. One mix has no direction of its own:\nthis gives it one, and TURN lets you feel the same music from another side.");
                 if (ImGui::BeginPopup("##feelp")) {
                     if (ImGui::Checkbox("feel the form on the bed", &gMagenta.feel)) gMagenta.save();
@@ -8568,7 +9439,7 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                     if (ImGui::IsItemDeactivatedAfterEdit()) gMagenta.save();
                     ImGui::Separator();
                     ImGui::TextDisabled("THE BODY NOW");
-                    for (int z = 0; z < NZONES; z++) { ImGui::ProgressBar(gFeelGain[z], ImVec2(160, 5), ""); ImGui::SameLine(); ImGui::TextUnformatted(z == 3 ? "ROOT" : kZoneNames[z]); }
+                    for (int z = 0; z < NZONES; z++) { ImGui::ProgressBar(gFeelGain[z], ImVec2(160, 5), ""); ImGui::SameLine(); ImGui::TextUnformatted(kZoneNames[z]); }
                     ImGui::EndPopup();
                 }
             }
@@ -8643,13 +9514,25 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                     ImGui::Separator();
                     ImGui::TextDisabled("THE VIEW");
                     ImGui::SetNextItemWidth(220);
-                    ImGui::SliderFloat("tilt", &gMagenta.viewTilt, 0.15f, 1.3f, "%.2f");
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("from nearly side-on to nearly from above");
+                    ImGui::SliderAngle("turn##view", &gGridViewTurn, -180.0f, 180.0f, "%.0f deg");
+                    if (ImGui::IsItemDeactivatedAfterEdit()) gMagenta.save();
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("walk round the grid: only the view turns, the sound stays where it is.\nRight-drag on the grid does the same");
+                    ImGui::SetNextItemWidth(220);
+                    ImGui::SliderFloat("tilt", &gMagenta.viewTilt, 0.0f, 1.5708f, "%.2f");
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("from level with the grid to straight down on it");
                     if (ImGui::IsItemDeactivatedAfterEdit()) gMagenta.save();
                     ImGui::SetNextItemWidth(220);
-                    ImGui::SliderFloat("perspective", &gMagenta.viewDepth, 2.2f, 12.0f, "%.1f");
+                    ImGui::SliderFloat("perspective", &gMagenta.viewDepth, 2.2f, 60.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("how near the eye is: low = strong perspective, high = flat");
                     if (ImGui::IsItemDeactivatedAfterEdit()) gMagenta.save();
+                    // straight-on views: no perspective, square to the screen
+                    if (ImGui::SmallButton("From above")) { gGridViewTurn = 0; gMagenta.viewTilt = 1.5708f; gMagenta.viewDepth = 60.0f; gMagenta.save(); }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("the grid flat and square: SOFT left, INTENSE right, VAST up, CLOSE down");
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("From the front")) { gGridViewTurn = 0; gMagenta.viewTilt = 0.0f; gMagenta.viewDepth = 60.0f; gMagenta.save(); }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("level with the grid: STILL down, MOVING up (shift-drag or scroll lifts the instrument)");
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Angled")) { gGridViewTurn = -0.62f; gMagenta.viewTilt = 0.60f; gMagenta.viewDepth = 4.2f; gMagenta.save(); }
                     ImGui::Separator();
                     ImGui::TextDisabled("ROTATION");
                     ImGui::SetNextItemWidth(220);
@@ -8659,7 +9542,7 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                     static const char* kAxN[3] = {"about the upright axis", "about the level axis", "about the diagonal"};
                     for (int i = 0; i < 3; i++) if (ImGui::RadioButton(kAxN[i], s.rotAxis == i)) { s.rotAxis = i; gMagenta.save(); }
                     ImGui::Separator();
-                    if (ImGui::MenuItem("Back to how it was")) { s.rot = 0; s.rotAxis = 0; gMagenta.reach = 0.6f; gMagenta.followSec = 0.5f; gMagenta.viewTilt = 0.60f; gMagenta.viewDepth = 4.2f; gMagenta.save(); }
+                    if (ImGui::MenuItem("Back to how it was")) { s.rot = 0; s.rotAxis = 0; gMagenta.reach = 0.6f; gMagenta.followSec = 0.5f; gMagenta.viewTilt = 0.60f; gMagenta.viewDepth = 4.2f; gGridViewTurn = -0.62f; gMagenta.save(); }
                     ImGui::EndPopup();
                 }
             }
@@ -8669,6 +9552,7 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                     const ImVec2 c = scr(v);
                     ImGui::SetCursorScreenPos(ImVec2(c.x - 38, c.y - 13));
                     char id[16]; snprintf(id, sizeof id, "##end%d", ax * 2 + e);
+                    if (v[0] * v[0] + v[1] * v[1] < 0.2f) continue;      // pointing at the eye: nothing to click
                     if (ImGui::InvisibleButton(id, ImVec2(76, 26)) && can) {
                         q[ax] = std::min(1.0f, std::max(-1.0f, q[ax] + (e ? 0.25f : -0.25f)));
                         W2L(q, s.pos); gMagenta.save();
@@ -8677,18 +9561,32 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                 }
             ImGui::SetCursorScreenPos(ImVec2(sc.x - 1.5f * Rs, sc.y - 1.5f * Rs));
             ImGui::InvisibleButton("##cshape", ImVec2(3 * Rs, 3 * Rs));
+            // Which grid you see and draw on: lying down (soft/intense by close/vast), or upright when you look from the front or the side (by still/moving). Flat on, it would only be a line.
+            const bool upr = gMagenta.viewTilt < 0.35f;
+            const int gU = upr && std::fabs(std::cos(gGridViewTurn)) < 0.707f ? 2 : 0, gW = upr ? 1 : 2, gN = 3 - gU - gW;
+            auto gp = [&](float u, float w, float* o) { o[gU] = u; o[gW] = w; o[gN] = 0; };
             const bool gridHv = ImGui::IsItemHovered(), gridOn = ImGui::IsItemActive() && can, gridTip = ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal);
+            // right-drag: walk round the grid and over it. Only the view moves.
+            if (gridHv && ImGui::IsMouseDragging(ImGuiMouseButton_Right, 2.0f)) {
+                gGridViewTurn += io.MouseDelta.x * 0.008f;
+                if (gGridViewTurn > 3.14159f) gGridViewTurn -= 6.28318f; else if (gGridViewTurn < -3.14159f) gGridViewTurn += 6.28318f;
+                gMagenta.viewTilt = std::min(1.5708f, std::max(0.0f, gMagenta.viewTilt + io.MouseDelta.y * 0.008f));
+                gMagWheelSave = 0.6f;
+            }
             {
                 if (gridOn) {
-                    if (io.KeyShift) s.pos[1] = std::min(1.0f, std::max(-1.0f, s.pos[1] - io.MouseDelta.y / (Rs * cvb)));   // shift: up and down
+                    if (io.KeyShift && io.KeyAlt) s.span[1] = std::min(1.0f, std::max(0.0f, s.span[1] - io.MouseDelta.y / (Rs * std::max(0.25f, cvb))));   // its range up and down
+                    else if (io.KeyShift) s.pos[1] = std::min(1.0f, std::max(-1.0f, s.pos[1] - io.MouseDelta.y / (Rs * cvb)));   // shift: up and down
                     else {      // the point under the mouse on the grid (at the instrument's height), wherever the grid has been turned to
                         const float ev[3] = {0, 0, -Dp}, dv[3] = {(io.MousePos.x - sc.x) / Rs, -(io.MousePos.y - sc.y) / Rs, Dp};
                         float ew[3], dw[3], eo[3], dd[3];
                         for (int j = 0; j < 3; j++) { ew[j] = V[j] * ev[0] + V[3 + j] * ev[1] + V[6 + j] * ev[2]; dw[j] = V[j] * dv[0] + V[3 + j] * dv[1] + V[6 + j] * dv[2]; }
                         W2L(ew, eo); W2L(dw, dd);
-                        if (std::fabs(dd[1]) > 1e-4f) {
-                            const float t = (s.pos[1] - eo[1]) / dd[1];
-                            if (t > 0) { s.pos[0] = std::min(1.0f, std::max(-1.0f, eo[0] + t * dd[0])); s.pos[2] = std::min(1.0f, std::max(-1.0f, eo[2] + t * dd[2])); }
+                        if (std::fabs(dd[gN]) > 1e-4f) {
+                            const float t = (s.pos[gN] - eo[gN]) / dd[gN];
+                            const float hx = eo[gU] + t * dd[gU], hz = eo[gW] + t * dd[gW];
+                            if (t > 0 && io.KeyAlt) { s.span[gU] = std::min(1.0f, std::fabs(hx - s.pos[gU])); s.span[gW] = std::min(1.0f, std::fabs(hz - s.pos[gW])); if (s.span[gU] < 0.04f) s.span[gU] = 0; if (s.span[gW] < 0.04f) s.span[gW] = 0; }   // option: draw its range from where it stands
+                            else if (t > 0) { s.pos[gU] = std::min(1.0f, std::max(-1.0f, hx)); s.pos[gW] = std::min(1.0f, std::max(-1.0f, hz)); }
                         }
                     }
                 }
@@ -8699,7 +9597,7 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
             if (ImGui::IsItemDeactivated()) gMagenta.save();
             if (gMagWheelSave > 0 && (gMagWheelSave -= io.DeltaTime) <= 0) gMagenta.save();
             if (gridOn || (gridHv && io.MouseWheel != 0)) ImGui::SetTooltip("INTENSITY %+.2f  \xC2\xB7  SPACE %+.2f  \xC2\xB7  MOVEMENT %+.2f", q[0], q[2], q[1]);
-            else if (gridTip) ImGui::SetTooltip(can ? "drag: move the instrument on the grid\nshift-drag or scroll: lift it  \xC2\xB7  double-click: centre" : "a sound described in your own words plays as it comes: pick one from the list to shape it");
+            else if (gridTip) ImGui::SetTooltip(can ? "drag: move the instrument on the grid\noption-drag: draw its range (the box it travels in by itself)\nshift-drag or scroll: lift it  \xC2\xB7  double-click: centre\nright-drag: turn the view (GRID has From above / From the front)" : "a sound described in your own words plays as it comes: pick one from the list to shape it");
             // is this point of the space inside the solid? (the plane's dots are hidden there)
             auto inside = [&](const float* p) {
                 const float d = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
@@ -8723,24 +9621,35 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                     const bool lx = ix % 4 == 0, lz = iz % 4 == 0;
                     if (!lx && !lz) continue;
                     const bool edge = (lx && std::abs(ix) == 16) || (lz && std::abs(iz) == 16), mid = (lx && ix == 0) || (lz && iz == 0), node = lx && lz;
-                    const float p[3] = {ix / 16.0f, 0, iz / 16.0f};
+                    float p[3]; gp(ix / 16.0f, iz / 16.0f, p);
                     dotL(p, edge ? 0.9f : mid ? 0.75f : node ? 0.7f : 0.42f, edge || node ? 1.7f : 1.3f);
                 }
             for (int ax = 0; ax < 3; ax++)
-                for (int i = -13; i <= 13; i++) { if (!i || (ax != 1 && std::abs(i) <= 10)) continue; float p[3] = {0, 0, 0}; p[ax] = i * 0.1f; dot(p, 0.6f * (1.0f - std::fabs(i) / 22.0f), 1.3f); }
+                for (int i = -13; i <= 13; i++) { if (!i || (ax != gN && std::abs(i) <= 10)) continue; float p[3] = {0, 0, 0}; p[ax] = i * 0.1f; dot(p, 0.6f * (1.0f - std::fabs(i) / 22.0f), 1.3f); }
             if (can) {     // the two grid lines through the instrument (where it stands), and rings that leave it while it sounds
                 for (int i = -32; i <= 32; i++) {
                     const float t = i / 32.0f;
-                    const float px[3] = {t, 0, s.pos[2]}, pz[3] = {s.pos[0], 0, t};
+                    float px[3], pz[3]; gp(t, s.pos[gW], px); gp(s.pos[gU], t, pz);
                     dotL(px, gridOn ? 1.0f : 0.85f, 1.6f);
                     dotL(pz, gridOn ? 1.0f : 0.85f, 1.6f);
+                }
+                // its range: the box it travels in by itself, and where it is in it right now
+                if (s.span[gU] > 0.004f || s.span[gW] > 0.004f) {
+                    const float x0 = std::max(-1.0f, s.pos[gU] - s.span[gU]), x1 = std::min(1.0f, s.pos[gU] + s.span[gU]), z0 = std::max(-1.0f, s.pos[gW] - s.span[gW]), z1 = std::min(1.0f, s.pos[gW] + s.span[gW]);
+                    for (int i = 0; i <= 28; i++) {
+                        const float t = i / 28.0f;
+                        float e0[3], e1[3], e2[3], e3[3]; gp(x0 + (x1 - x0) * t, z0, e0); gp(x0 + (x1 - x0) * t, z1, e1); gp(x0, z0 + (z1 - z0) * t, e2); gp(x1, z0 + (z1 - z0) * t, e3);
+                        dotL(e0, 1.0f, 2.0f); dotL(e1, 1.0f, 2.0f); dotL(e2, 1.0f, 2.0f); dotL(e3, 1.0f, 2.0f);
+                    }
+                    float at[3]; gMagenta.roamed(ks, at);
+                    for (int i = 0; i < 14; i++) { const float an = i / 14.0f * 6.2831853f; float pp[3]; gp(at[gU] + 0.05f * std::cos(an), at[gW] + 0.05f * std::sin(an), pp); dotL(pp, 1.0f, 1.5f); }
                 }
                 const float live = playing ? clamp01(s.w * gMagenta.playGain(ks)) * clamp01(0.25f + 3.0f * gMagenta.peak.load()) : 0.0f;
                 if (live > 0.01f)
                     for (int k = 0; k < 3; k++) {
                         const float ph = std::fmod((float)ImGui::GetTime() * 0.3f + k / 3.0f, 1.0f), rr = 0.08f + ph * 0.8f;
-                        for (int i = 0; i < 40; i++) { const float an = i / 40.0f * 6.2831853f, p[3] = {s.pos[0] + rr * std::cos(an), 0, s.pos[2] + rr * std::sin(an)};
-                            if (std::fabs(p[0]) <= 1 && std::fabs(p[2]) <= 1) dotL(p, (1.0f - ph) * live, 1.3f); }
+                        for (int i = 0; i < 40; i++) { const float an = i / 40.0f * 6.2831853f; float p[3]; gp(s.pos[gU] + rr * std::cos(an), s.pos[gW] + rr * std::sin(an), p);
+                            if (std::fabs(p[gU]) <= 1 && std::fabs(p[gW]) <= 1) dotL(p, (1.0f - ph) * live, 1.3f); }
                     }
             }
             for (const Dot& d : dots) if (!d.front) dl->AddCircleFilled(d.p, d.r, IM_COL32(255, 255, 255, (int)(d.a * 255)), 6);
@@ -8783,7 +9692,7 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                         for (float& q : n) q *= sgn;
                         const float diff = std::max(0.0f, n[0] * Lx + n[1] * Ly + n[2] * Lz), rim = std::pow(1.0f - std::min(1.0f, std::fabs(n[2])), 3.0f);
                         const float sh2 = (0.14f + 0.86f * diff) * (0.58f + 0.42f * std::min(1.0f, o.r)), hl = std::pow(diff, 16.0f) * 0.5f + rim * 0.28f;
-                        col[(size_t)it * NP + ip] = IM_COL32((int)std::min(255.0f, 12 + (120 - 12) * sh2 + 255 * hl), (int)std::min(255.0f, 22 + (190 - 22) * sh2 + 255 * hl), (int)std::min(255.0f, 44 + (255 - 44) * sh2 + 255 * hl), can ? 255 : 150);
+                        col[(size_t)it * NP + ip] = shadeCol(ks, sh2, hl, can ? 255 : 150);
                     }
                 const ImVec2 uv = dl->_Data->TexUvWhitePixel;
                 for (const Face& f : fc) {
@@ -8794,6 +9703,13 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                     dl->PrimWriteVtx(vx[f.i0].p, uv, col[f.i0]); dl->PrimWriteVtx(vx[f.i1].p, uv, col[f.i1]);
                     dl->PrimWriteVtx(vx[f.i2].p, uv, col[f.i2]); dl->PrimWriteVtx(vx[f.i3].p, uv, col[f.i3]);
                 }
+            }
+            if (can && (s.span[gU] > 0.004f || s.span[gW] > 0.004f)) {      // its range over everything, in its own colour: the solid must not hide what you drew
+                const float x0 = std::max(-1.0f, s.pos[gU] - s.span[gU]), x1 = std::min(1.0f, s.pos[gU] + s.span[gU]), z0 = std::max(-1.0f, s.pos[gW] - s.span[gW]), z1 = std::min(1.0f, s.pos[gW] + s.span[gW]);
+                float cn[4][3]; gp(x0, z0, cn[0]); gp(x1, z0, cn[1]); gp(x1, z1, cn[2]); gp(x0, z1, cn[3]); for (auto& e : cn) e[gN] = s.pos[gN]; ImVec2 pc[4];
+                for (int i = 0; i < 4; i++) { float w3[3], v[3]; L2W(cn[i], w3); view(w3, v); pc[i] = scr(v); }
+                dl->AddConvexPolyFilled(pc, 4, layerCol(ks, 45)); dl->AddPolyline(pc, 4, K(0.95f), ImDrawFlags_Closed, 1.5f);
+                float at[3], w3[3], v[3]; gMagenta.roamed(ks, at); L2W(at, w3); view(w3, v); dl->AddCircleFilled(scr(v), 5.0f, K(1), 20);
             }
             for (const Dot& d : dots) if (d.front) dl->AddCircleFilled(d.p, d.r, IM_COL32(255, 255, 255, (int)(d.a * 255)), 6);
             if (gMagenta.feel) {     // where the body lies on the form: five points, head to feet, each as bright as that zone is felt
@@ -8817,12 +9733,13 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                     const ImVec2 pz = scr(v); const float g = clamp01(gFeelGain[z]);
                     dl->AddCircleFilled(pz, 3.0f + 5.0f * g, IM_COL32(255, 255, 255, (int)(60 + 195 * g)), 16);
                     dl->AddCircle(pz, 3.0f + 5.0f * g, IM_COL32(10, 10, 12, 255), 16, 1.2f);
-                    text(ImVec2(pz.x + 12, pz.y - 7), K(0.45f + 0.5f * g), z == 3 ? "ROOT" : kZoneNames[z], 10.5f);
+                    text(ImVec2(pz.x + 12, pz.y - 7), K(0.45f + 0.5f * g), kZoneNames[z], 10.5f);
                 }
             }
             for (int ax = 0; ax < 3; ax++)
                 for (int e = 0; e < 2; e++) {
                     float p[3] = {0, 0, 0}, v[3]; p[ax] = (e ? 1.0f : -1.0f) * 1.5f; view(p, v);
+                    if (v[0] * v[0] + v[1] * v[1] < 0.2f) continue;      // this direction points at the eye (a straight-on view): its name would sit on the instrument
                     spacedC(scr(v), K(labHv == ax * 2 + e ? 1.0f : e ? 0.62f : 0.4f), kEnd[ax][e], 11.0f, 1.4f);
                 }
             if (can) {     // the handle: the instrument's point, its foot on the grid, and (fainter) where the journey has it right now
@@ -8901,8 +9818,8 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                 char id[16]; snprintf(id, sizeof id, "##mkw%d", i);
                 if (ImGui::InvisibleButton(id, ImVec2(segW, ph))) { s.play = i; gMagenta.save(); }
                 const bool on = s.play == i;
-                if (on) dl->AddRectFilled(p, ImVec2(p.x + segW, p.y + ph), K(1), ph / 2);
-                spacedC(ImVec2(p.x + segW / 2, p.y + ph / 2), on ? kWhite : K(ImGui::IsItemHovered() ? 1.0f : 0.8f), kWhen[i], 11.5f, 1.2f);
+                if (on) artChoice(dl, p, ImVec2(p.x + segW, p.y + ph), true, false, ph / 2);
+                spacedC(ImVec2(p.x + segW / 2, p.y + ph / 2), artInk(on, ImGui::IsItemHovered()), kWhen[i], 11.5f, 1.2f);
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", kWhenTip[i]);
             }
             const float kw = 74, nx = segX + 3 * segW + 18, nw = cx1 - kw - 10 - nx;
@@ -8940,41 +9857,44 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
     // ── right: the output, and the five sections of the body ──
     {
         const float x = W_ - M - RW;
+        // one container: the output on top, a hairline, then the layers / sounds / live pages
         const ImVec2 a(x, top), b(x + RW, top + 148);
-        card(a, b);
-        spaced(ImVec2(a.x + 32, a.y + 30), K(0.95f), "OUTPUT", 14.0f, 3.2f);
+        static float liveEnd = 0;                         // where the LIVE page's last row ended: its card is as tall as it needs
         {
-            const ImVec2 p(a.x + 28, a.y + 68); const float w = RW - 56, h = 50, cw = w / 3;
-            dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), K(0.045f), h / 2);
-            dl->AddRect(p, ImVec2(p.x + w, p.y + h), kLine, h / 2);
+            const float c0y = b.y - 10, rowsH0 = std::min(5 * 76.0f, bottom - c0y - 78);
+            card(a, ImVec2(x + RW, std::max(bottom, gCreateRight == 2 ? liveEnd + 20 : 0.0f)));
+            dl->AddLine(ImVec2(a.x + 28, b.y - 9), ImVec2(b.x - 28, b.y - 9), kLine, 1.0f);
+        }
+        spaced(ImVec2(a.x + 28, a.y + 34), K(0.95f), "OUTPUT", 14.0f, 3.2f);
+        {
+            const ImVec2 p(a.x + 28, a.y + 72); const float g = 8, w = RW - 56, h = 34, cw = (w - 2 * g) / 3;
             static const char* nmO[3] = {"MONO", "STEREO", "SPATIAL"};
             const int modeOf[3] = {2, gCircleBed ? 3 : 1, 4};
             const int em = gEngine.params.engineMode.load();
             for (int i = 0; i < 3; i++) {
-                const ImVec2 q(p.x + i * cw, p.y);
+                const ImVec2 q(std::round(p.x + i * (cw + g)), p.y);
                 ImGui::SetCursorScreenPos(q);
                 char id[16]; snprintf(id, sizeof id, "##co%d", i);
                 if (ImGui::InvisibleButton(id, ImVec2(cw, h))) gEngine.params.engineMode.store(modeOf[i]);
                 const bool on = em == modeOf[i];
-                if (on) dl->AddRectFilled(q, ImVec2(q.x + cw, q.y + h), K(1), h / 2);
-                spacedC(ImVec2(q.x + cw / 2, q.y + h / 2), on ? kWhite : K(0.9f), nmO[i], 13.0f, 1.8f);
+                artChoice(dl, q, ImVec2(std::round(q.x + cw), q.y + h), on, ImGui::IsItemHovered(), 10);
+                spacedC(ImVec2(q.x + cw / 2, q.y + h / 2), artInk(on, ImGui::IsItemHovered()), nmO[i], 13.0f, 1.8f);
             }
         }
-        const ImVec2 c0(x, b.y + 22);
+        const ImVec2 c0(x, b.y - 10);
         const float rowsH = std::min(5 * 76.0f, bottom - c0.y - 78);
         const ImVec2 c1(x + RW, c0.y + 66 + rowsH + 12);
-        card(c0, c1);
         int& rightPage = gCreateRight;                    // 0 the five layers of the body, 1 the sounds to play by hand, 2 playing along
         {
-            static const char* pg[3] = {"SOUND LAYERS", "SOUNDS", "LIVE"};
-            float hx = c0.x + 32;
+            static const char* pg[3] = {"BED", "SOUNDS", "LIVE"};
+            float hx = c0.x + 28;
             for (int i = 0; i < 3; i++) {
-                const float tw = spacedW(pg[i], 14.0f, 3.2f);
+                const float tw = spacedW(pg[i], 14.0f, 2.4f);
                 ImGui::SetCursorScreenPos(ImVec2(hx - 6, c0.y + 20));
                 char id[16]; snprintf(id, sizeof id, "##crp%d", i);
                 if (ImGui::InvisibleButton(id, ImVec2(tw + 12, 34))) rightPage = i;
                 const bool on = rightPage == i;
-                spaced(ImVec2(hx, c0.y + 30), K(on ? 0.95f : ImGui::IsItemHovered() ? 0.7f : 0.38f), pg[i], 14.0f, 3.2f);
+                spaced(ImVec2(hx, c0.y + 30), K(on ? 0.95f : ImGui::IsItemHovered() ? 0.7f : 0.38f), pg[i], 14.0f, 2.4f);
                 if (on) dl->AddLine(ImVec2(hx, c0.y + 52), ImVec2(hx + tw, c0.y + 52), K(0.85f), 1.5f);
                 hx += tw + 20;
             }
@@ -8988,9 +9908,8 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                 ImGui::SetCursorScreenPos(p);
                 const bool c = ImGui::InvisibleButton(id, ImVec2(w, 28)) && en;
                 const bool hv = ImGui::IsItemHovered();
-                dl->AddRectFilled(p, ImVec2(p.x + w, p.y + 28), on ? K(hv ? 0.9f : 1.0f) : IM_COL32(255, 255, 255, hv && en ? 34 : 16), 14);
-                if (!on) dl->AddRect(p, ImVec2(p.x + w, p.y + 28), kLine, 14);
-                spacedC(ImVec2(p.x + w / 2, p.y + 14), on ? kWhite : K(en ? 0.85f : 0.32f), label, 10.5f, 1.4f);
+                artChoice(dl, p, ImVec2(p.x + w, p.y + 28), on, hv && en, 14);
+                spacedC(ImVec2(p.x + w / 2, p.y + 14), on ? artInk(true) : K(en ? 0.85f : 0.32f), label, 10.5f, 1.4f);
                 if (hv && tip) ImGui::SetTooltip("%s", tip);
                 return c;
             };
@@ -9045,17 +9964,26 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
             if (gMagenta.mrt3() && gMagenta.mrt3Native()) {
                 // bass 1 · drums 2 · other 4, and the role each set of them is
                 static const int kRoleOf[8] = {6, 0, 1, 3, 2, 4, 5, 6}, kMaskOf[7] = {1, 2, 4, 3, 5, 6, 7};
-                const int mask = gMrt3Role >= 0 ? kMaskOf[gMrt3Role] : gMrt3Role == -1 ? 0 : (gMagenta.drums ? 7 : 5);
-                head("PLAYS", !gFollow ? "mic guide off" : !micLive ? "waiting for mic" : gMagenta.guide.load() && playing ? "following live audio" : "press Play to follow");
+                const bool jam = gMrt3Role == -3;
+                const int shown = jam ? gJamRole : gMrt3Role;
+                const int mask = shown >= 0 ? kMaskOf[shown] : shown == -1 ? 0 : (gMagenta.drums ? 7 : 5);
+                char st[64];
+                if (jam && gJamYou) { static const char* kYou[8] = {"", "bass", "drums", "bass + drums", "the rest", "bass + the rest", "drums + the rest", "everything"}; snprintf(st, sizeof st, "you: %s", kYou[gJamYou]); }
+                else snprintf(st, sizeof st, "%s", !gFollow ? "mic guide off" : !micLive ? "waiting for mic" : gMagenta.guide.load() && playing ? (jam ? "listening for your part" : "following live audio") : "press Play to follow");
+                head("PLAYS", st);
                 const float pw = (lw - 18) / 4;
                 float px = lx;
-                if (pill("##m3auto", ImVec2(px, ly), pw, "AUTO", gMrt3Role == -1, true, "the model decides what to play from what it hears.\nclick again: back to what Create's drums switch says")) { gMrt3Role = gMrt3Role == -1 ? -2 : -1; pushMrt3Live(); saveLive(); }
+                if (pill("##m3auto", ImVec2(px, ly), pw, "JAM", jam, true, "AVA listens to which part you play (bass, drums, or the rest) and the model plays the others,\nso on the bed you and it are felt in different zones. It turns FOLLOW and FEEL on.\nclick again: it plays what Create's drums switch says, whatever you play")) {
+                    gMrt3Role = jam ? -2 : -3;
+                    if (gMrt3Role == -3) { gJamYou = 0; gJamRole = -2; gJam.micFeel.store(true); if (!gFollow) { gFollow = true; if (!gMicOn) setMic(true, false); } }
+                    pushMrt3Live(); saveLive();
+                }
                 static const char* kPart[3] = {"DRUMS", "BASS", "OTHER"}; static const int kBit[3] = {2, 1, 4};
                 for (int i = 0; i < 3; i++) {
                     px += pw + 6;
                     ImGui::PushID(i);
                     if (pill("##m3part", ImVec2(px, ly), pw, kPart[i], (mask & kBit[i]) != 0, true, "which parts it plays along with you: drums, bass, and everything else")) {
-                        const int m2 = (mask ? mask : 7) ^ kBit[i];
+                        const int m2 = (mask ? mask : 7) ^ kBit[i];      // by hand: the jam stops choosing
                         if (m2) { gMrt3Role = kRoleOf[m2]; pushMrt3Live(); saveLive(); }      // at least one part stays
                     }
                     ImGui::PopID();
@@ -9079,6 +10007,56 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                 if (ImGui::IsItemDeactivated()) saveLive();
                 ly += 28;
             }
+            // ── SUPPORT: how much it leads, how much it makes room for the people playing ──
+            {
+                JamSupport& u = gJam.sup;
+                const bool out = u.layOut.load(), hears = gMicOn && u.micLive.load() && playing;
+                const float y = hears ? u.you.load() : 0.0f, gd = u.gainDb.load();
+                char st[64];
+                if (out) snprintf(st, sizeof st, "sitting out");
+                else if (!gMicOn) snprintf(st, sizeof st, "mic off: calmer, but deaf");
+                else if (!hears) snprintf(st, sizeof st, "listens once it plays");
+                else if (y > 0.5f) snprintf(st, sizeof st, "you play: it is %.0f dB back", -gd);
+                else if (gd > 0.5f) snprintf(st, sizeof st, "answering you");
+                else snprintf(st, sizeof st, "waiting for you");
+                head("SUPPORT", st, y > 0.5f || out ? 0.95f : 0.55f);
+                float v = u.amount.load();
+                const float bw = 78, dw = 30, sw = lw - bw - dw - 26;
+                if (slider("##supamt", ImVec2(lx + 8, ly + 8), sw - 8, &v)) u.amount.store(v);
+                if (ImGui::IsItemDeactivated()) saveLive();
+                if (ImGui::IsItemHovered() || ImGui::IsItemActive()) ImGui::SetTooltip("left: the model leads. right: it supports (%.0f%%).\nWhile you play into the mic it comes down, leaves a gap where your instrument sits,\nplays less and wanders less. When you rest it comes back and answers.", v * 100);
+                text(ImVec2(lx, ly + 20), K(v < 0.34f ? 0.95f : 0.4f), "leads", 12.0f);
+                text(ImVec2(lx + sw - textW("supports", 12.0f), ly + 20), K(v > 0.66f ? 0.95f : 0.4f), "supports", 12.0f);
+                if (pill("##supout", ImVec2(lx + lw - bw - dw - 6, ly - 4), bw, "SIT OUT", out, true, "the model goes silent until you click again: the room is yours")) u.layOut.store(!out);
+                if (pill("##supset", ImVec2(lx + lw - dw, ly - 4), dw, "...", false, true, "how it supports")) ImGui::OpenPopup("##supp");
+                static bool supHook = getenv("AVA_CREATE_SUPPORT") != nullptr;
+                if (supHook) { supHook = false; ImGui::OpenPopup("##supp"); }
+                if (ImGui::BeginPopup("##supp")) {
+                    bool ch = false;
+                    auto row = [&](const char* lb, std::atomic<float>& a, float lo, float hi, const char* fmt, const char* tip) {
+                        float q = a.load(); ImGui::SetNextItemWidth(190);
+                        if (ImGui::SliderFloat(lb, &q, lo, hi, fmt)) a.store(q);
+                        ch |= ImGui::IsItemDeactivatedAfterEdit();
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
+                    };
+                    ImGui::TextDisabled("WHILE YOU PLAY");
+                    row("step back", u.duckDb, 0, 24, "%.0f dB", "how far its level comes down");
+                    row("make room", u.roomDb, 0, 18, "%.0f dB", "how deep a gap is cut where your instrument's sound sits");
+                    row("leave space", u.space, 0, 1, "%.2f", "fewer notes and less wandering. Some of it applies all the time");
+                    if (ImGui::Checkbox("the drums sit out", &gSupNoDrums)) ch = true;
+                    ImGui::TextDisabled("WHEN YOU REST");
+                    row("come back in", u.backSec, 0.2f, 8, "%.1f s", "how long it waits to return, so it does not jump into your pauses");
+                    row("answer", u.answer, 0, 1, "%.2f", "how much it comes forward after a phrase of yours (two seconds or longer)");
+                    if (hears) {
+                        ImGui::Separator();
+                        ImGui::TextDisabled("you are %+.0f dB over the room, around %.0f Hz, %.1f notes a second", u.youDb.load(), u.centreHz.load(), u.notes.load());
+                    }
+                    if (ch) saveLive();
+                    ImGui::EndPopup();
+                }
+                if (hears) { dl->AddRectFilled(ImVec2(lx, ly + 38), ImVec2(lx + lw, ly + 40), K(0.06f), 1); dl->AddRectFilled(ImVec2(lx, ly + 38), ImVec2(lx + lw * y, ly + 40), P(255), 1); }
+                ly += 46;
+            }
             // ── MIRROR ──
             if (!gMagenta.mrt3()) {
                 const bool listening = gMirrorFrom >= 0, answering = gMagenta.infl > 0.005f && gMagenta.inflId.rfind("mic_", 0) == 0;
@@ -9098,9 +10076,51 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                 if (pill("##lvcon", ImVec2(px, ly), 96, "CARRY ON", false, listening, "the model listens to your phrase and plays on from it.\nWhile music is playing it takes about 40 seconds to take over (the model cannot play and listen at once,\nso it first plays ahead to cover the listening).")) mirrorEnd(true);
                 ly += 44;
             }
+            // ── REPEAT: how much of what it plays comes round again ──
+            {
+                PhraseLoop& p = gJam.phrase;
+                static bool rnHook = getenv("AVA_CREATE_RENEW") != nullptr;      // screenshot hook: AVA_CREATE_RENEW=0..1 shows a phrase going round
+                if (rnHook) {
+                    rnHook = false; p.renew.store((float)atof(getenv("AVA_CREATE_RENEW")));
+                    std::fill_n(p.store(), 2 * 8 * 48000, 0.0f); p.start(8 * 48000, 4, 120.0f, true, 0);
+                    for (int i = 0; i < p.steps; i++) p.age[i].store((i * 5) % 7); p.at.store(3); p.renewing.store(true);
+                }
+                float v = p.renew.load();
+                const bool on = p.on();
+                char st[80];
+                if (v >= 0.995f) snprintf(st, sizeof st, "always new");
+                else if (!playing && !on) snprintf(st, sizeof st, "holds a phrase once it plays");
+                else if (!on) snprintf(st, sizeof st, "%s", gPhraseMsg.empty() ? "letting go of the last phrase" : gPhraseMsg.c_str());
+                else if (v < 0.005f) snprintf(st, sizeof st, "the same phrase, held");
+                else snprintf(st, sizeof st, "%.0f%% new each time round", v * 100);
+                head("REPEAT", st, on ? 0.8f : 0.55f);
+                const float bw = 62, nw = 44, sw = lw - bw - nw - 32;
+                if (slider("##rnamt", ImVec2(lx + 8, ly + 8), sw - 8, &v)) p.renew.store(v > 0.985f ? 1.0f : v < 0.015f ? 0.0f : v);
+                if (ImGui::IsItemDeactivated()) saveLive();
+                if (ImGui::IsItemHovered() || ImGui::IsItemActive()) ImGui::SetTooltip("left: its last %d bars go round and round, so you can learn them and play with them.\nright: it never repeats.\nbetween: each half bar has a %.0f%% chance to be new, and what is new stays.\nWhile it repeats, changes to the instruments are heard as the phrase renews: press NEW to hear them now.", gPhraseBars, v * 100);
+                char bl[16]; snprintf(bl, sizeof bl, "%d BARS", gPhraseBars);
+                if (pill("##rnbars", ImVec2(lx + lw - bw - nw - 6, ly - 4), bw, bl, false, true, "how long the phrase is: click for 2, 4 or 8 bars.\nWith no steady beat a bar is counted as two seconds")) { gPhraseBars = gPhraseBars == 2 ? 4 : gPhraseBars == 4 ? 8 : 2; saveLive(); }
+                if (pill("##rnnew", ImVec2(lx + lw - nw, ly - 4), nw, "NEW", p.fresh.load() > 0, on, on ? "a new phrase, once: it is replaced as it comes round, then repeats again" : "nothing is repeating")) p.fresh.store(p.steps);
+                // the phrase: a block for each half bar. Solid = has come round many times, outline = new
+                if (on) {
+                    const int N = p.steps, cur = p.at.load(); const float gp = 3, w1 = (lw - gp * (N - 1)) / N, y0 = ly + 28;
+                    for (int i = 0; i < N; i++) {
+                        const ImVec2 q(lx + i * (w1 + gp), y0), z(q.x + w1, y0 + 7);
+                        const bool nu = i == cur && p.renewing.load();
+                        dl->AddRectFilled(q, z, nu ? P(255) : K(0.10f + 0.10f * std::min(5, p.age[i].load())), 2);
+                        if (i == cur) dl->AddRect(ImVec2(q.x - 1.5f, q.y - 1.5f), ImVec2(z.x + 1.5f, z.y + 1.5f), K(0.9f), 3, 0, 1.4f);
+                    }
+                } else {
+                    text(ImVec2(lx, ly + 20), K(v < 0.34f ? 0.95f : 0.4f), "the same again", 12.0f);
+                    text(ImVec2(lx + sw - textW("always new", 12.0f), ly + 20), K(v > 0.66f ? 0.95f : 0.4f), "always new", 12.0f);
+                }
+                ly += 54;
+            }
             // ── LOOPS ──
             {
                 static std::string grabMsg; static double grabT = -100;
+                static bool lpHook = getenv("AVA_CREATE_LOOPS") != nullptr;      // screenshot hook: AVA_CREATE_LOOPS=1..4 shows that many loops
+                if (lpHook) { lpHook = false; for (int k = 0; k < std::min(4, atoi(getenv("AVA_CREATE_LOOPS"))); k++) { LiveJam::Loop& q = gJam.loops[k]; q.buf.assign(96000, 0.0f); q.len = 48000; q.bars = 4; q.bpm = 90; q.beat = true; q.state.store(1); } }
                 char hd[80] = "";
                 if (glfwGetTime() - grabT < 6.0) snprintf(hd, sizeof hd, "%s", grabMsg.c_str());
                 spaced(ImVec2(lx, ly), K(0.5f), "LOOPS", 11.5f, 2.0f);
@@ -9118,12 +10138,14 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                 }
                 ly += 28;
                 for (int k = 0; k < LiveJam::kLoops; k++) {
+                    if (gJam.loops[k & ~1].state.load() != 1 && gJam.loops[k | 1].state.load() != 1) continue;      // an empty row takes no room
                     LiveJam::Loop& lp = gJam.loops[k];
+                    const float cw2 = (lw - 18) / 2, lx1 = lx + (k & 1) * (cw2 + 18);      // two to a row
                     const bool has = lp.state.load() == 1;
                     const float my = ly + 11;
                     char ix[8]; snprintf(ix, sizeof ix, "%d", k + 1);
-                    text(ImVec2(lx, my - 8), K(has ? 0.9f : 0.25f), ix, 14.5f);
-                    const float sx = lx + 22, sw = lw - 22 - 34;
+                    text(ImVec2(lx1, my - 8), K(has ? 0.9f : 0.25f), ix, 14.5f);
+                    const float sx = lx1 + 22, sw = cw2 - 22 - 34;
                     if (has) {
                         float v = std::min(1.0f, lp.gain.load());
                         const float pk = std::min(1.0f, lp.peak.load() * 1.5f);
@@ -9131,7 +10153,7 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                         char id[16]; snprintf(id, sizeof id, "##lvl%d", k);
                         if (slider(id, ImVec2(sx, my), sw, &v)) lp.gain.store(v);
                         if (ImGui::IsItemHovered() || ImGui::IsItemActive()) ImGui::SetTooltip(lp.beat ? "loop %d: %d bars at %.0f bpm (%.1f s)  \xC2\xB7  level %.0f%%" : "loop %d: %d bars of two seconds, no steady beat (%.1f s)  \xC2\xB7  level %.0f%%", k + 1, lp.bars, lp.beat ? lp.bpm : (float)lp.len / 48000.0f, lp.beat ? (float)lp.len / 48000.0f : v * 100.0f, v * 100.0f);
-                        const ImVec2 xc(lx + lw - 10, my);
+                        const ImVec2 xc(lx1 + cw2 - 10, my);
                         ImGui::SetCursorScreenPos(ImVec2(xc.x - 12, xc.y - 12));
                         snprintf(id, sizeof id, "##lvx%d", k);
                         if (ImGui::InvisibleButton(id, ImVec2(24, 24))) gJam.removeLoop(k);
@@ -9139,12 +10161,12 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                         dl->AddLine(ImVec2(xc.x - 5, xc.y - 5), ImVec2(xc.x + 5, xc.y + 5), K(al), 1.6f); dl->AddLine(ImVec2(xc.x - 5, xc.y + 5), ImVec2(xc.x + 5, xc.y - 5), K(al), 1.6f);
                         if (ImGui::IsItemHovered()) ImGui::SetTooltip("remove this loop");
                     } else dl->AddLine(ImVec2(sx, my), ImVec2(sx + sw, my), K(0.08f), 1.5f);
-                    ly += 25;
+                    if (k & 1) ly += 25;
                 }
                 dl->PushClipRect(ImVec2(lx, ly), ImVec2(lx + lw, ly + 16), true);
                 text(ImVec2(lx, ly), K(0.45f), hd[0] ? hd : (gJam.anyLoop() ? "loops play while the piece plays" : ""), 12.0f);
                 dl->PopClipRect();
-                ly += 24;
+                ly += 14;
             }
             // ── CUE ──
             {
@@ -9179,6 +10201,7 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
                 if (slider("##lvcl", ImVec2(sx, ly + 14), sw, &v, !can)) gJam.cueLevel.store(v * 1.5f);
                 if (ImGui::IsItemDeactivated()) saveLive();
                 if (ImGui::IsItemHovered() || ImGui::IsItemActive()) ImGui::SetTooltip("headphone level  \xC2\xB7  drop takes %.1f s  \xC2\xB7  the model is %.0f%% in the room", gJam.dropSec.load(), gJam.roomModel.load() * 100.0f);
+                liveEnd = ly + 28;
             }
         }
         if (rightPage == 1) {
@@ -9199,10 +10222,67 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
             const ImVec2 dc(c0.x + 46, my);
             ImGui::SetCursorScreenPos(ImVec2(dc.x - 15, dc.y - 15));
             if (ImGui::InvisibleButton("##zm", ImVec2(30, 30))) { gZoneMute[z] = !gZoneMute[z]; touched = true; }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip(gZoneMute[z] ? "muted: click to bring it back" : "click to mute this section");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip(gZoneMute[z] ? "muted: click to bring it back" : "the form of the sound as this part of the body faces it:\nwhere it swells towards this section, the surface comes forward.\nclick to mute this section");
             if (gZoneMute[z]) dl->AddCircle(dc, 12, zoneCol(z, 1.0f), 32, 2.0f);
-            else dl->AddCircleFilled(dc, 10.0f + 3.0f * lv[z], zoneCol(z, on ? 0.35f + 0.65f * lv[z] : 0.12f), 32);
-            text(ImVec2(c0.x + 82, my - 8), K(on ? 0.96f : 0.4f), kZoneName[z], 15.5f);
+            else {
+                // the form of the sound as this part of the body faces it: the same solid, seen from here.
+                // Where it swells towards this section the surface comes forward and is lit.
+                float fw[3]; feelDir(z, fw);
+                { const float n = std::sqrt(fw[0] * fw[0] + fw[1] * fw[1] + fw[2] * fw[2]); if (n > 1e-5f) for (float& q : fw) q /= n; else { fw[0] = 0; fw[1] = 1; fw[2] = 0; } }
+                const float ax[3] = {std::fabs(fw[1]) > 0.9f ? 1.0f : 0.0f, std::fabs(fw[1]) > 0.9f ? 0.0f : 1.0f, 0.0f};
+                float rt[3] = {ax[1] * fw[2] - ax[2] * fw[1], ax[2] * fw[0] - ax[0] * fw[2], ax[0] * fw[1] - ax[1] * fw[0]};
+                { const float n = std::sqrt(rt[0] * rt[0] + rt[1] * rt[1] + rt[2] * rt[2]); for (float& q : rt) q /= n; }
+                float up[3] = {fw[1] * rt[2] - fw[2] * rt[1], fw[2] * rt[0] - fw[0] * rt[2], fw[0] * rt[1] - fw[1] * rt[0]};
+                {   // it moves: the eye circles the place it looks from (wider and faster the louder this section is),
+                    // and the picture turns slowly, each section at its own pace, so the form is seen all round
+                    static float ph[NZONES] = {0, 1.3f, 2.6f, 3.9f, 5.2f}, sp[NZONES] = {0, 0, 0, 0, 0};
+                    const float dtv = std::min(0.05f, io.DeltaTime), act = on ? lv[z] : 0.0f;
+                    ph[z] += dtv * (0.55f + 2.6f * act);
+                    sp[z] += dtv * (0.22f + 0.05f * z + 0.9f * act);
+                    const float wob = 0.38f + 0.45f * act, cx = wob * std::cos(ph[z]), sy = wob * std::sin(ph[z] * 0.83f + z);
+                    float f2[3]; for (int i = 0; i < 3; i++) f2[i] = fw[i] + cx * rt[i] + sy * up[i];
+                    const float n2 = std::sqrt(f2[0] * f2[0] + f2[1] * f2[1] + f2[2] * f2[2]);
+                    for (int i = 0; i < 3; i++) fw[i] = f2[i] / n2;
+                    float r2[3] = {up[1] * fw[2] - up[2] * fw[1], up[2] * fw[0] - up[0] * fw[2], up[0] * fw[1] - up[1] * fw[0]};
+                    const float n3 = std::sqrt(r2[0] * r2[0] + r2[1] * r2[1] + r2[2] * r2[2]);
+                    for (float& q : r2) q /= n3;
+                    const float u2[3] = {fw[1] * r2[2] - fw[2] * r2[1], fw[2] * r2[0] - fw[0] * r2[2], fw[0] * r2[1] - fw[1] * r2[0]};
+                    const float cs = std::cos(sp[z]), sn = std::sin(sp[z]);
+                    for (int i = 0; i < 3; i++) { rt[i] = cs * r2[i] + sn * u2[i]; up[i] = -sn * r2[i] + cs * u2[i]; }
+                }
+                const int topL = (int)std::ceil(std::min((float)SHL, std::max(0.0f, gMagenta.shDeg)));
+                const float R = (18.0f + 4.0f * lv[z]) * (0.8f + 0.2f * std::min(1.0f, shE[0] * 1.6f)), dimA = on ? 1.0f : 0.25f;
+                enum { NA = 7, NB = 20 };
+                ImVec2 pt[NA + 1][NB]; float br[NA + 1][NB];
+                for (int ia = 0; ia <= NA; ia++)
+                    for (int ib = 0; ib < NB; ib++) {
+                        const float an = ia / (float)NA * 1.5707963f, bn = ib / (float)NB * 6.2831853f;
+                        const float ca = std::cos(an), sa = std::sin(an), cb = std::cos(bn), sb = std::sin(bn);
+                        const float d[3] = {ca * fw[0] + sa * (cb * rt[0] + sb * up[0]), ca * fw[1] + sa * (cb * rt[1] + sb * up[1]), ca * fw[2] + sa * (cb * rt[2] + sb * up[2])};
+                        float f = 0;
+                        for (int l = 1; l <= topL; l++) f += shSum(d, l) / (1.0f + 0.5f * l);
+                        const float bump = std::tanh(f * (1.4f + 1.6f * lv[z])), r = 0.72f + (0.22f + 0.10f * lv[z]) * bump;     // louder: the form stands out further
+                        pt[ia][ib] = ImVec2(dc.x + R * r * sa * cb, dc.y - R * r * sa * sb);
+                        br[ia][ib] = (0.12f + 0.62f * ca * ca + 0.34f * bump) * (0.6f + 0.4f * lv[z]);
+                    }
+                const ImDrawListFlags was = dl->Flags;
+                dl->Flags &= ~ImDrawListFlags_AntiAliasedFill;      // no seams between the faces
+                dl->PushClipRectFullScreen();
+                for (int ia = NA - 1; ia >= 0; ia--)          // rim first, the middle (nearest) last
+                    for (int ib = 0; ib < NB; ib++) {
+                        const int jb = (ib + 1) % NB;
+                        const float bq = 0.25f * (br[ia][ib] + br[ia][jb] + br[ia + 1][ib] + br[ia + 1][jb]);
+                        dl->AddQuadFilled(pt[ia][ib], pt[ia][jb], pt[ia + 1][jb], pt[ia + 1][ib], zoneCol(z, std::min(1.0f, std::max(0.08f, bq)) * dimA));
+                    }
+                dl->PopClipRect();
+                dl->Flags = was;
+            }
+            {   // how hard this part of the bed is being driven right now, 0 to 10 (its own output, which is kept to what is felt)
+                static bool feltDemo = getenv("AVA_FELT_DEMO") != nullptr; static const float kFd[NZONES] = {0.21f, 0.58f, 0.62f, 0.79f, 0.66f};
+                const float ft = feltDemo ? kFd[z] : lv[z]; const bool show = on && (playing || feltDemo);
+                text(ImVec2(c0.x + 82, my - (show ? 16 : 8)), K(on ? 0.96f : 0.4f), kArtZone[z], 15.5f);
+                if (show) { char fb[24]; if (ft < 0.03f) snprintf(fb, sizeof fb, "still"); else snprintf(fb, sizeof fb, "felt %.1f", 10 * std::min(1.0f, ft)); text(ImVec2(c0.x + 82, my + 3), ft < 0.03f ? K(0.4f) : P(230), fb, 12.0f); }
+            }
             const float sx = c0.x + 158, sw = c1.x - 36 - sx;
             float v = clamp01(gZoneLvl[z]);
             // live: what this layer is doing right now, a bright line rising and falling under its level
@@ -9238,75 +10318,7 @@ static void drawComposer(ImDrawList* dl, float W_, float H_) {
         if (touched) savePiece();
     }
 
-    // ── bottom: stop · record · time · where it is · generate ──
-    {
-        const float yc = H_ - 52;
-        const bool rec = gRec.on();
-        ImGui::SetCursorScreenPos(ImVec2(M, yc - 18));
-        if (ImGui::InvisibleButton("##crec", ImVec2(36, 36)) && (ready || rec)) {
-            if (!rec) {
-                time_t tt = time(nullptr); char stamp[32]; strftime(stamp, sizeof stamp, "%Y-%m-%d %H%M%S", localtime(&tt));
-                const char* home = getenv("HOME");
-                const std::string root = std::string(home ? home : ".") + "/Music/AVA OS", name = std::string("Journey ") + stamp;
-                gMagRecFolder.clear();
-                gMagRecMsg = gRec.start(root + "/" + name, name) ? "" : "could not write to " + root;
-            } else { const long lost = gRec.lost(); gMagRecFolder = gRec.stop(); gMagRecMsg = gMagRecFolder.empty() ? "too short to keep" : lost ? "saved, with gaps: the disk fell behind" : "saved to " + gMagRecFolder; }
-        }
-        dl->AddCircleFilled(ImVec2(M + 18, yc), rec ? 8.0f + 1.5f * (float)std::sin(glfwGetTime() * 5.0) : 7.0f, IM_COL32(240, 84, 76, ready || rec ? 255 : 90), 24);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip(rec ? "stop and save the set" : "record a full set: the music and all five sections, one file each, ready for Play");
-        char tm[40]; snprintf(tm, sizeof tm, "%d:%02d / %d:%02d", (int)gPieceT / 60, (int)gPieceT % 60, (int)len / 60, (int)len % 60);
-        text(ImVec2(M + 52, yc - 9), K(0.95f), tm, 15.5f);      // on the bar's centre line, with the dot, the scrubber, the mic and play
-        {
-            char line[200]; std::string why;
-            if (rec) { const int rs = (int)gRec.seconds(); snprintf(line, sizeof line, "recording %d:%02d", rs / 60, rs % 60); }
-            else if (st == MagentaSrc::Off && !gMagenta.installed(&why)) snprintf(line, sizeof line, "%s", why.c_str());
-            else if (playing) {
-                // what it plays through, and what the leveller is doing: the first things to look at when nothing is heard
-                const bool dev = gSelDevice >= 0 && gSelDevice < (int)gDevices.size();
-                snprintf(line, sizeof line, "%s  ·  %d gap%s  ·  %s%s  ·  level %+.0f dB", gMagenta.mrt3() ? (gMagenta.guide.load() ? "MRT3 + mic" : "MRT3") : gMagenta.listening() ? "listening" : "playing", gMagenta.dropped, gMagenta.dropped == 1 ? "" : "s",
-                         dev ? gDevices[gSelDevice].name.c_str() : "no output chosen", dev && gDevices[gSelDevice].channels < 7 ? " (music only: no bed channels)" : "", gMagenta.gainDb.load());
-            }
-            else if (!gMagRecMsg.empty()) snprintf(line, sizeof line, "%s", gMagRecMsg.c_str());
-            else snprintf(line, sizeof line, "%s", st == MagentaSrc::Off ? "" : gMagenta.status().c_str());
-            dl->PushClipRect(ImVec2(M + 52, yc + 12), ImVec2(W_ - M - 270, yc + 34), true);
-            text(ImVec2(M + 52, yc + 15), K(0.45f), line, 12.0f);
-            dl->PopClipRect();
-        }
-        const float gx = W_ - M + 28;      // play lives in the COMPOSITION card now: the scrubber and the mic run to the edge
-        float v = (float)(gPieceT / len);
-        {   // start over, beside the time
-            const float nr = 14.0f; const ImVec2 nc(M + 196, yc);
-            ImGui::SetCursorScreenPos(ImVec2(nc.x - 18, nc.y - 18));
-            if (ImGui::InvisibleButton("##cnew2", ImVec2(36, 36))) { pieceSeek(0); if (ready) gMagenta.restart(); }
-            const bool nh = ImGui::IsItemHovered();
-            dl->AddCircleFilled(nc, nr, IM_COL32(255, 255, 255, nh ? 30 : 16), 40); dl->AddCircle(nc, nr, kLine, 40);
-            dl->PathArcTo(nc, 5.6f, -0.6f, 4.3f, 24); dl->PathStroke(K(0.9f), 0, 1.5f);
-            { const ImVec2 e(nc.x + 5.6f * std::cos(-0.6f), nc.y + 5.6f * std::sin(-0.6f)); dl->AddTriangleFilled(ImVec2(e.x - 4.0f, e.y - 1.8f), ImVec2(e.x + 2.2f, e.y - 3.1f), ImVec2(e.x + 0.9f, e.y + 2.7f), K(0.9f)); }
-            if (nh) ImGui::SetTooltip("start over: a new take, from the beginning");
-        }
-        const float sx = M + 236, sw = gx - 44 - 56 - sx;
-        if (slider("##cpos", ImVec2(sx, yc), sw, &v)) pieceSeek(v * len);
-        {   // MIC: a voice or an instrument with the model's music. Right-click: the LIVE page (follow, mirror, loops, cue)
-            const ImVec2 mc(gx - 46, yc);
-            ImGui::SetCursorScreenPos(ImVec2(mc.x - 18, mc.y - 18));
-            if (ImGui::InvisibleButton("##cmic", ImVec2(36, 36))) { setMic(!gMicOn); if (gMicOn) gCreateRight = 2; }
-            const bool h = ImGui::IsItemHovered(), live = gMicOn && gIn.running();
-            if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) gCreateRight = 2;
-            if (h) {
-                if (!gMicOn) ImGui::SetTooltip("mic: play or sing with the model's music (heard and felt).\nIts controls are on the LIVE page, on the right.");
-                else if (live) ImGui::SetTooltip("mic on: %s\nclick to turn off  \xC2\xB7  LIVE (on the right): follow your notes, mirror a phrase, loops, cue", gInDevName.c_str());
-                else ImGui::SetTooltip("mic: %s", micAuthStatus() == 1 ? "blocked by macOS (System Settings > Privacy > Microphone)" : gIn.lastError.empty() ? "starting" : gIn.lastError.c_str());
-            }
-            const ImU32 bg = gMicOn ? K(0.92f) : K(h ? 0.14f : 0.06f), fg = gMicOn ? kWhite : K(h ? 0.95f : 0.7f);
-            if (live) { const float pk = std::min(1.0f, gIn.peak.load() * 1.6f); if (pk > 0.01f) dl->AddCircle(mc, 17 + 4 * pk, gIn.peak.load() > 0.98f ? IM_COL32(255, 120, 90, 220) : P((int)(90 + 140 * pk)), 32, 2.0f); }
-            else if (gMicOn) dl->AddCircle(mc, 18, IM_COL32(255, 190, 80, 220), 32, 1.5f);
-            dl->AddCircleFilled(mc, 16, bg, 32);
-            dl->AddRectFilled(ImVec2(mc.x - 3, mc.y - 8), ImVec2(mc.x + 3, mc.y + 2), fg, 3);
-            dl->PathArcTo(ImVec2(mc.x, mc.y - 1), 6, 0.0f, 3.1415927f, 16);
-            dl->PathStroke(fg, 0, 1.5f);
-            dl->AddLine(ImVec2(mc.x, mc.y + 5), ImVec2(mc.x, mc.y + 8), fg, 1.5f);
-        }
-    }
+    foot();
     ImGui::PopStyleVar(2);
 }
 
@@ -9985,7 +10997,10 @@ int main(int argc, char** argv) {
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 2);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
     glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
-    GLFWwindow* win = glfwCreateWindow(1500, 860, "AVA OS", nullptr, nullptr);
+    int winW = 1500, winH = 860; if (const char* e = getenv("AVA_WIN")) sscanf(e, "%d,%d", &winW, &winH);      // screenshots at another size
+    static const bool silentTest = getenv("AVA_PULL") != nullptr;      // a test run stays behind and is deaf to the keyboard and the mouse: whoever is at the computer cannot press pause in it
+    if (silentTest) { gMagenta.noSave = true; glfwWindowHint(GLFW_FOCUSED, GLFW_FALSE); glfwWindowHint(GLFW_FOCUS_ON_SHOW, GLFW_FALSE); }
+    GLFWwindow* win = glfwCreateWindow(winW, winH, "AVA OS", nullptr, nullptr);
     // drop a set folder (or one of its stems) anywhere on the window to load it
     glfwSetDropCallback(win, [](GLFWwindow*, int count, const char** paths) {
         if (count < 1) return;
@@ -10047,7 +11062,8 @@ int main(int argc, char** argv) {
     ImFont* fontM = io.Fonts->AddFontFromFileTTF(fontPath.c_str(), coolvetica ? 17.0f : 15.0f, &fcfg, granges.Data);
     if (!fontM) io.Fonts->AddFontDefault();
     gFontSmall = io.Fonts->AddFontFromFileTTF(fontPath.c_str(), coolvetica ? 13.5f : 12.0f, &fcfg, granges.Data);
-    ImGui_ImplGlfw_InitForOpenGL(win, true);
+    gFontBig = io.Fonts->AddFontFromFileTTF(fontPath.c_str(), 26.0f, &fcfg, io.Fonts->GetGlyphRangesDefault());
+    ImGui_ImplGlfw_InitForOpenGL(win, !silentTest);
     ImGui_ImplOpenGL3_Init("#version 150");
 
     if (FILE* f = fopen(appSupportFile("ui_hairline.txt").c_str(), "r")) { int v = 0; if (fscanf(f, "%d", &v) == 1) gUiHairline = v == 1; fclose(f); }
@@ -10057,19 +11073,24 @@ int main(int argc, char** argv) {
     gRing.init(48000); // 1 s
     gOut.player = &gPlayer;
     gOut.bed = &gBed;
+    gOut.omni = &gOmni; loadOmni();
+    gOut.orbits = &gOrb; loadOrbits();
     gOut.genRead = MagentaSrc::readCb;
-    gOut.genCtx = &gMagenta;
+    gOut.genCtx = &gMagenta; gOut.chan = gMagenta.nature.feel = &gChanFeel;
     gOut.jam = &gJam;
+    loadJames();
     gMagenta.mic = &gJam;
     gOut.rec = &gRec;
 #ifdef __APPLE__
+    modelPrefAtLaunch();
     { std::string d = appSupportFile("magenta"); mkdir(d.c_str(), 0755); gMagenta.setDirs(d); }
 #endif
     loadLive();
+    canvasLoad();
     if (gMagenta.mrt3()) gFollow = false; // opt into audio guidance each launch
-    gMagenta.load();
+    gMagenta.load(); gMagenta.infl = 0;      // a song that steered another day does not steer today: turn it on again in the tools
     loadMagMidi();
-    loadPiece();
+    loadPiece(); if (gMood == kNature) { gMagenta.nature.on.store(true); gMagenta.nature.load(natureDir()); }
     gDevices = listOutputDevices();
     { std::lock_guard<std::mutex> lk(gDevMx); gDevScan = gDevices; }
     startDeviceScanner();
@@ -10077,6 +11098,7 @@ int main(int argc, char** argv) {
     // quit. Nothing audible is started (no tap, no audio, no MIDI, no remote),
     // so it can run beside a live AVA OS.
     const char* shotPath = getenv("AVA_SHOT");
+    if (shotPath) gMagenta.noSave = true;      // a screenshot run never writes the piece (its hooks move the view, and the piece is saved on the way out)
     if (!shotPath) startRemote();
     // default: first device with >=7 out channels (the interface); otherwise
     // the OS default output — on a laptop the tap mutes the music apps, so we
@@ -10106,7 +11128,8 @@ int main(int argc, char** argv) {
     }
     applyPreset(kTabPreset[0]);
     // screenshot / automation hooks: start on a given mode + artifact sub-tab
-    if (const char* m = getenv("AVA_MODE")) gMode = std::min(std::max(atoi(m), 0), 2);
+    if (const char* m = getenv("AVA_MODE")) gMode = std::min(std::max(atoi(m), 0), 4);
+    if (const char* t = getenv("AVA_OMNI_RING")) gOmRing = std::min(4, std::max(-1, atoi(t)));
     if (const char* t = getenv("AVA_ARTIFACT_TAB")) gArtifactTab = std::min(std::max(atoi(t), 0), 3);
     if (const char* t = getenv("AVA_VISUAL_TAB")) gVisualTab = std::min(std::max(atoi(t), 0), 1);
     if (getenv("AVA_SETTINGS")) gShowHealth = true;
@@ -10189,16 +11212,33 @@ int main(int argc, char** argv) {
         }
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
+        if (silentTest) {
+            static const char* script = getenv("AVA_MOUSE"); bool moved = false;      // tests: a hand of its own, "seconds,x,y,down;..."
+            if (script) { float pt = 0, px = 0, py = 0; int pd = 0; const float now = (float)glfwGetTime(); std::string all = script; for (size_t i = 0; i < all.size();) { const size_t j = std::min(all.find(';', i), all.size()); float t, x, y; int d; if (sscanf(all.c_str() + i, "%f,%f,%f,%d", &t, &x, &y, &d) == 4) { if (now < t) { if (pt > 0) { const float u = (now - pt) / std::max(0.01f, t - pt); px += (x - px) * u; py += (y - py) * u; } break; } pt = t; px = x; py = y; pd = d; } i = j + 1; } if (pt > 0) { ImGui::GetIO().AddMousePosEvent(px, py); ImGui::GetIO().AddMouseButtonEvent(0, pd != 0); moved = true; } }
+            if (script) { static int sec = -1; if ((int)(glfwGetTime() * 5) != sec) { sec = (int)(glfwGetTime() * 5); const auto& q = ImGui::GetIO(); if (q.MouseDown[0]) fprintf(stderr, "\n[hand] t %.1f at %.0f %.0f down\n", glfwGetTime(), q.MousePos.x, q.MousePos.y); } }
+            if (!moved) ImGui::GetIO().AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+        }
+        if (static const char* drag = getenv("AVA_CANVAS_DRAG"); drag && getenv("AVA_SHOT")) {      // screenshots: a hand on the mouse. x,y,dx,dy: press at x,y, move by dx,dy over 10 frames, let go
+            static int f = 0; float x, y, dx, dy; if (++f > 14 && sscanf(drag, "%f,%f,%f,%f", &x, &y, &dx, &dy) == 4) { const float u = std::min(1.0f, std::max(0.0f, (f - 18) / 10.0f)); ImGui::GetIO().AddMousePosEvent(x + dx * u, y + dy * u); if (f == 17) ImGui::GetIO().AddMouseButtonEvent(0, true); if (f == 29) ImGui::GetIO().AddMouseButtonEvent(0, false); static const int again = getenv("AVA_CLICK2") ? atoi(getenv("AVA_CLICK2")) : 0; if (again && (f == 29 + again || f == 33 + again)) ImGui::GetIO().AddMouseButtonEvent(0, f == 29 + again); }      // AVA_CLICK2=n: a second click n frames later
+        }
+        if (static const char* key = getenv("AVA_KEY"); key && getenv("AVA_SHOT")) {      // tests: r = right arrow, l = left, e = Return, one every six frames
+            static int f = 0; const int q = ++f - 18; if (q >= 0 && q / 6 < (int)strlen(key) && (q % 6 == 0 || q % 6 == 3)) { const char c = key[q / 6]; ImGui::GetIO().AddKeyEvent(c == 'r' ? ImGuiKey_RightArrow : c == 'l' ? ImGuiKey_LeftArrow : ImGuiKey_Enter, q % 6 == 0); }
+        }
         ImGui::NewFrame();
         { int w = gRemoteMicWant.exchange(-1); if (w >= 0) setMic(w == 1); }
 
         processMidi(glfwGetTime(), ImGui::GetIO().DeltaTime);
         magentaTick(ImGui::GetIO().DeltaTime);
         keyboardLauncher();
+        omTick(); obTick();
+        // screenshots: the planets move with no device open (AVA_ORBIT_DEMO=1)
+        if (static const bool demo = getenv("AVA_ORBIT_DEMO") && getenv("AVA_SHOT"); demo) { gOrb.run = true; static float b[7][800]; memset(b, 0, sizeof b); float* zz[5] = {b[2], b[3], b[4], b[5], b[6]}; gOrb.render(b[0], b[1], zz, 800); }
+        // screenshots: the lights travel with no device open (AVA_OMNI_DEMO=1)
+        if (static const bool demo = getenv("AVA_OMNI_DEMO") && getenv("AVA_SHOT"); demo) { gOmni.orbit.store(atoi(getenv("AVA_OMNI_DEMO")) == 1); static float b[7][800]; memset(b, 0, sizeof b); float* zz[5] = {b[2], b[3], b[4], b[5], b[6]}; gOmni.render(b[0], b[1], zz, 800); }
         { static double tIn = 0; double tn = glfwGetTime();
           static float inPkMax = 0; inPkMax = std::max(inPkMax, gIn.peak.load());   // hold the 2 s max: speech is gone by the time a sample lands
           if (gIn.running() && tn - tIn > 2.0) { tIn = tn;
-            if (inPkMax > 0.01f) fprintf(stderr, "[input] peak %.2f\n", inPkMax); inPkMax = 0; } }
+            if (inPkMax > 0.01f) fprintf(stderr, "[input] peak %.2f\n", inPkMax); inPkMax = 0; if (gOut.linkOn.load()) fprintf(stderr, "[james] Audio Link level %.3f\n", gOut.linkPeak.load()); } }
 
         // TEST ALL sweep: when the current zone's pulse ends, fire the next,
         // so each amp/transducer can be verified by feel in order
@@ -10808,11 +11848,17 @@ int main(int argc, char** argv) {
         };
         const float modeRowH = 32 + 14;       // the row and the gap under it
 
+        const bool resonance = gMode == 2 && gArtifactTab == 0 && !gCircleBed;      // Tune: its own picture of the bed, no left card
+        if (gMode == 3) omOctagon(dl, octC, octR);
+        else if (gMode == 4) obField(dl, octC, octR);
+        else if (resonance) { const float half = std::min(400.0f, W_ / 2 - sh.M - sh.RW - 36); drawResonance(dl, ImVec2(std::floor(W_ / 2 - half), sh.top + 4), ImVec2(std::floor(W_ / 2 + half), sh.bottom)); }
+        else {
         drawShaderOctagon(dl, octC, octR);   // the shader shows through the glass, masked to the body
         // Visual on the circle: the picture in its glass, with only the transducers' lights over it
         gCircLightsOnly = gCircleBed && gMode == 1;
         drawOctagon(dl, octC, octR);
         gCircLightsOnly = false;
+        }
 
 
 
@@ -10827,6 +11873,7 @@ int main(int argc, char** argv) {
             ImGui::SetCursorScreenPos(ImVec2(p0.x + 24, p0.y + 14));
             std::string devLabel = "Output";
             if (ImGui::Button(devLabel.c_str(), ImVec2(86, 28))) ImGui::OpenPopup("##devices");
+            if (static bool hook = getenv("AVA_OUTPUT_OPEN") != nullptr; hook) { hook = false; ImGui::OpenPopup("##devices"); }      // screenshots
             if (ImGui::BeginPopup("##devices")) {
                 int nch = (gSelDevice >= 0 && gSelDevice < (int)gDevices.size())
                               ? gDevices[gSelDevice].channels : 2;
@@ -11048,6 +12095,37 @@ int main(int argc, char** argv) {
                         if (ImGui::IsItemHovered()) ImGui::SetTooltip("off = felt only; your amp makes the sound");
                     }
                 }
+#ifdef __APPLE__
+                // ── James: the other Mac, over the USB-C cable ──
+                ImGui::Separator();
+                ImGui::TextDisabled("JAMES  \xC2\xB7  USB-C CABLE");
+                {
+                    bool on = gJamesOn; if (ImGui::Checkbox("On##james", &on)) { setJames(on); saveJames(); }
+                    ImGui::SameLine(0, 14);
+                    const std::string at = gJamNet.status(); const bool conn = gJamNet.connected(), link = gOut.linkOn.load();
+                    if (!gJamesOn) ImGui::TextDisabled("off");
+                    else if (conn) ImGui::TextColored(ImVec4(0.45f, 0.9f, 0.6f, 1), "connected  \xC2\xB7  %s", gJamNet.from().c_str());
+                    else if (link) ImGui::TextColored(ImVec4(0.45f, 0.9f, 0.6f, 1), "connected  \xC2\xB7  through Audio Link");
+                    else if (at.empty()) ImGui::TextColored(ImVec4(1, 0.75f, 0.3f, 1), "not connected  \xC2\xB7  no cable");
+                    else ImGui::TextColored(ImVec4(1, 0.75f, 0.3f, 1), "not connected  \xC2\xB7  James sends to %s", at.c_str());
+                    if (gJamesOn) {
+                        float v = gJamNet.volume.load(), bm = gJamNet.bufferMs.load(); const float pk = link && !conn ? gOut.linkPeak.load() : gJamNet.level.load();
+                        ImGui::TextDisabled("VOLUME"); ImGui::SameLine(0, 6); ImGui::SetNextItemWidth(110); if (ImGui::SliderFloat("##jvol", &v, 0.0f, 2.0f, "%.2fx")) { gJamNet.volume.store(v); gOut.linkVol.store(v); } if (ImGui::IsItemDeactivatedAfterEdit()) saveJames();
+                        if (link && !conn) ImGui::SetItemTooltip("how strongly James is felt. How loud it is heard is set in Audio Link");
+                        if (!link || conn) { ImGui::SameLine(0, 18); ImGui::TextDisabled("BUFFER"); ImGui::SameLine(0, 6); ImGui::SetNextItemWidth(110); if (ImGui::SliderFloat("##jbuf", &bm, 5.0f, 100.0f, "%.0f ms")) gJamNet.bufferMs.store(bm); if (ImGui::IsItemDeactivatedAfterEdit()) saveJames();
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("shorter = less delay, longer = safer\nlost %ld  \xC2\xB7  late %ld  \xC2\xB7  gaps %ld  \xC2\xB7  clocks apart %.0f ppm", gJamNet.lost.load(), gJamNet.late.load(), gJamNet.gaps.load(), gJamNet.ppm.load()); }
+                        ImGui::SameLine(0, 18); ImGui::TextDisabled("LEVEL"); ImGui::SameLine(0, 6);
+                        const ImVec2 mp = ImGui::GetCursorScreenPos(); const float mw = 110, mh = 8, my = mp.y + (ImGui::GetFrameHeight() - mh) / 2;
+                        ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(mp.x, my), ImVec2(mp.x + mw, my + mh), IM_COL32(255, 255, 255, 18), 3);
+                        if (pk > 0.003f) ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(mp.x, my), ImVec2(mp.x + mw * std::min(1.0f, pk), my + mh), pk > 0.98f ? IM_COL32(255, 120, 90, 255) : IM_COL32(140, 235, 255, 230), 3);
+                        ImGui::Dummy(ImVec2(mw, ImGui::GetFrameHeight()));
+                        if (link && !conn) ImGui::TextDisabled("you hear James from Audio Link itself; AVA adds the feeling on the bed");
+                        else { bool h = gJamNet.hear.load(); if (ImGui::Checkbox("Hear James too", &h)) { gJamNet.hear.store(h); saveJames(); }
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("off = felt only"); }
+                        if (conn && pk > 0.01f && gInOn && gIn.running() && gIn.peak.load() > 0.02f) { ImGui::SameLine(0, 14); ImGui::TextDisabled("the live input is sounding too: if both are James, turn one off"); }
+                    }
+                }
+#endif
                 {
                     bool mon = gEngine.params.monitorVibOnStereo.load() != 0;
                     if (ImGui::Checkbox("Hear the bed on stereo outputs", &mon))
@@ -11298,7 +12376,7 @@ int main(int argc, char** argv) {
         const ImVec2 la(sh.M, sh.top), lb(sh.M + sh.LW, sh.bottom);
         const ImVec2 ra(W_ - sh.M - sh.RW, sh.top), rb(W_ - sh.M, sh.bottom);
         const bool rightCard = !(gMode == 2 && gArtifactTab == 0 && gCircleBed);   // the circle's tuner is one piece
-        dl->AddRectFilled(la, lb, cardBg, 24); dl->AddRect(la, lb, W(0.04f), 24);
+        if (!resonance) { dl->AddRectFilled(la, lb, cardBg, 24); dl->AddRect(la, lb, W(0.04f), 24); }
         if (rightCard) { dl->AddRectFilled(ra, rb, cardBg, 24); dl->AddRect(ra, rb, W(0.04f), 24); }
         // a card's inside: a child window from `y` down to the card's foot
         auto beginSide = [&](const char* id, ImVec2 a, ImVec2 b, float y) {
@@ -11323,14 +12401,19 @@ int main(int argc, char** argv) {
             bw = beginSide("##visR", ra, rb, ra.y + pad);
             drawVisualBody(win, bw, 2);
             endSide();
+        } else if (gMode == 3) {
+            // OMNISYNTH: the sounds on the left, the travelling lights and the notes on the right
+            beginSide("##omL", la, lb, la.y + pad); omBody(1); endSide();
+            beginSide("##omR", ra, rb, ra.y + pad); omBody(2); endSide();
+        } else if (gMode == 4) {
+            // ORBITS: what to add and the chosen planet on the left, play and motion on the right
+            beginSide("##obL", la, lb, la.y + pad); obBody(1); endSide();
+            beginSide("##obR", ra, rb, ra.y + pad); obBody(2); endSide();
         } else if (gMode == 2) {
             // ARTIFACT > Tune (Create is the composer): the dial on the left, the five readouts on the right
-            beginSide("##artL", la, lb, la.y + pad);
-            drawTunerBody(1);
-            endSide();
+            if (!resonance) { beginSide("##artL", la, lb, la.y + pad); drawTunerBody(1); endSide(); }
             if (rightCard) {
-                modeRow((ra.x + rb.x) / 2, ra.y + pad - 4);
-                beginSide("##artR", ra, rb, ra.y + pad + modeRowH - 4);
+                beginSide("##artR", ra, rb, ra.y + pad);
                 drawTunerBody(2);
                 endSide();
             }
@@ -11566,7 +12649,12 @@ int main(int argc, char** argv) {
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
         if (shotPath) {
             static int shotFrames = 0;
-            if (++shotFrames == 40) {
+            bool wait = false;
+#if defined(__APPLE__) && defined(__arm64__)
+            { static int quiet = 0; quiet = cueTestBusy() ? 0 : quiet + 1; wait = quiet < 3 && glfwGetTime() < 40.0; }      // AVA_CUE_TEST: picture it after Cue has answered and the answer has been drawn
+#endif
+            if (getenv("AVA_PULL")) { static bool began = false; began |= gPulling.load(); wait = !began || gPulling.load(); }
+            if (static const int least = getenv("AVA_SHOT_FRAMES") ? atoi(getenv("AVA_SHOT_FRAMES")) : 40; ++shotFrames >= least && !wait && !gQuit.load()) {
                 std::vector<unsigned char> px((size_t)dw * dh * 3);
                 glPixelStorei(GL_PACK_ALIGNMENT, 1);
                 glReadPixels(0, 0, dw, dh, GL_RGB, GL_UNSIGNED_BYTE, px.data());
@@ -11603,6 +12691,10 @@ int main(int argc, char** argv) {
         }
     }
 
+#ifdef __APPLE__
+    linkStop();
+#endif
+    obRecord(false); if (gObDirty > 0) saveOrbits();      // a recording still running is closed properly
     stopAudio();
     if (gTapState.load() != 1) gTap.stop();   // never touch a tap still being created
 #ifdef __APPLE__

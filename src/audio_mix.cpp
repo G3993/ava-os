@@ -2,7 +2,10 @@
 // Windows): routing, solo, second sends, thermal guard, channel-finder ping
 // and per-channel meters. Backends only pull the tapped stereo, run the
 // engine, and hand the interleaved device buffer here.
+#include "channel_feel.h"
 #include "audio_out.h"
+#include "omni_synth.h"
+#include "orbit_synth.h"
 #include <vector>
 #include <algorithm>
 #include <cmath>
@@ -450,6 +453,21 @@ void mixOutputBlock(OutputUnit* self, Engine* eng, const float* L, const float* 
     captureMeters();
 }
 
+// OmniSynth and Orbits join last: never through the look-ahead (a finger has to be answered at once), and not into what the
+// engine listens to, or every note would be felt twice. vibR = the right side of a zone, where there is one.
+static void addOmni(OutputUnit* self, Engine* eng, std::vector<float>& monL, std::vector<float>& monR, float* const* vib, const float** vibR, int n) {
+    if (!self->omni && !self->orbits) return;
+    static thread_local std::vector<float> z[NZONES], r[NZONES]; float* zp[NZONES];
+    for (int k = 0; k < NZONES; k++) { z[k].assign(n, 0.0f); zp[k] = z[k].data(); }
+    bool any = self->omni && self->omni->render(monL.data(), monR.data(), zp, n);
+    if (self->orbits && self->orbits->render(monL.data(), monR.data(), zp, n)) any = true;
+    if (!any) return;
+    self->monL_ = monL.data(); self->monR_ = monR.data();
+    static thread_local float open = 1; const float want = eng->params.fxChoke.load() ? 0.0f : 1.0f;      // CHOKE stills the whole bed, this included
+    for (int i = 0; i < n; i++) { open += (want - open) * 0.002f; for (int k = 0; k < NZONES; k++) { zp[k][i] *= open; vib[k][i] += zp[k][i]; } }
+    for (int k = 0; k < NZONES; k++) if (vibR[k]) { r[k].resize(n); for (int i = 0; i < n; i++) r[k][i] = vibR[k][i] + zp[k][i]; vibR[k] = r[k].data(); }
+}
+
 // ── the per-block render shared by the macOS (AUHAL) and Windows (WASAPI) backends ──
 void renderOutputBlock(OutputUnit* self, Engine* eng, float* dst, int n, int ch, int tapTarget) {
     static thread_local std::vector<float> L, R, vib[NZONES];
@@ -469,7 +487,11 @@ void renderOutputBlock(OutputUnit* self, Engine* eng, float* dst, int n, int ch,
     self->ring()->pop(L.data(), R.data(), n);
     self->monL_ = self->monR_ = nullptr;
     self->cueL_ = self->cueR_ = nullptr;
-    const float* feelL = nullptr; const float* feelR = nullptr;   // the live input after its effects and level
+    // live players: the interface's input and the other computer, after effects and level. feel = on the bed, mon = in the room too
+    const float* feelL = nullptr; const float* feelR = nullptr;
+    static thread_local std::vector<float> fL, fR, oL, oR, tapL, tapR;
+    fL.assign(n, 0.0f); fR.assign(n, 0.0f); oL.assign(n, 0.0f); oR.assign(n, 0.0f);
+    tapL.assign(L.begin(), L.begin() + n); tapR.assign(R.begin(), R.begin() + n);   // the captured music alone
     // what the speakers get: the tap alone (a heard input is added in the
     // mixer, undelayed, via monL_/monR_)
     static thread_local std::vector<float> mL, mR;
@@ -492,8 +514,15 @@ void renderOutputBlock(OutputUnit* self, Engine* eng, float* dst, int n, int ch,
             L[i] += iL[i]; R[i] += iR[i];
         }
         self->micG_ = mic1;
-        if (self->inToSpeakers.load()) { self->monL_ = iL.data(); self->monR_ = iR.data(); }
-        feelL = iL.data(); feelR = iR.data();
+        if (!self->jam || self->jam->micFeel.load(std::memory_order_relaxed)) { for (int i = 0; i < n; i++) { fL[i] += iL[i]; fR[i] += iR[i]; } feelL = fL.data(); feelR = fR.data(); }
+        if (self->inToSpeakers.load()) { for (int i = 0; i < n; i++) { oL[i] += iL[i]; oR[i] += iR[i]; } self->monL_ = oL.data(); self->monR_ = oR.data(); }
+    }
+    if (JamNet* net = self->net) {
+        static thread_local std::vector<float> nL, nR; nL.resize(n); nR.resize(n);
+        if (net->read(nL.data(), nR.data(), n)) {
+            for (int i = 0; i < n; i++) { L[i] += nL[i]; R[i] += nR[i]; fL[i] += nL[i]; fR[i] += nR[i]; } feelL = fL.data(); feelR = fR.data();
+            if (net->hear.load(std::memory_order_relaxed)) { for (int i = 0; i < n; i++) { oL[i] += nL[i]; oR[i] += nR[i]; } self->monL_ = oL.data(); self->monR_ = oR.data(); }
+        }
     }
     // authored content owns the bed: a live DAW feed first, else a stem set.
     // Its music replaces the tap; zones it brings replace the engine's; zones
@@ -524,6 +553,25 @@ void renderOutputBlock(OutputUnit* self, Engine* eng, float* dst, int n, int ch,
         bool gen = false;
         if (!have && self->genRead && self->genRead(self->genCtx, mL.data(), mR.data(), n)) have = gen = true;
         self->genLive.store(gen, std::memory_order_relaxed);
+        const float* chanOut[NZONES];
+        // a song under it: what was captured stays, and the instruments play on top. When the song still reaches the room by
+        // itself (its own app is not muted) only the bed gets it here, or it would be heard twice
+        static thread_local std::vector<float> sL, sR; static thread_local float under = 0; const float want = gen && self->songUnder.load(std::memory_order_relaxed) ? 1.0f : 0.0f; const bool song = gen && (want > 0 || under > 0.001f), room = self->tapMutesSource;
+        if (!gen) under = 1;      // it was playing on its own until now: no dip when the instruments come in
+        else if (song) { sL.resize(n); sR.resize(n); for (int i = 0; i < n; i++) { under += (want - under) * 0.0002f; sL[i] = tapL[i] * under; sR[i] = tapR[i] * under; mL[i] *= 1 - 0.25f * under; mR[i] *= 1 - 0.25f * under; } }
+        if (self->linkRing && self->linkOn.load(std::memory_order_acquire)) {
+            static thread_local std::vector<float> aL, aR; aL.resize(n); aR.resize(n); const int av = self->linkRing->available(); if (av > tapTarget + 2 * n) self->linkRing->discard(av - tapTarget);
+            self->linkRing->pop(aL.data(), aR.data(), n); const float g = self->linkVol.load(std::memory_order_relaxed); float pk = self->linkPeak.load(std::memory_order_relaxed) * (float)std::exp(-n / 48000.0 / 0.35);
+            const bool in = self->linkInTap.load(std::memory_order_relaxed), need = !in || (gen && !song);
+            for (int i = 0; i < n; i++) { aL[i] *= g; aR[i] *= g; pk = std::max(pk, std::max(std::fabs(aL[i]), std::fabs(aR[i]))); if (need) { fL[i] += aL[i]; fR[i] += aR[i]; if (!in) { L[i] += aL[i]; R[i] += aR[i]; } } }
+            if (need) { feelL = fL.data(); feelR = fR.data(); }
+            if (gen && !song && in && self->tapMutesSource) { for (int i = 0; i < n; i++) { oL[i] += aL[i]; oR[i] += aR[i]; } self->monL_ = oL.data(); self->monR_ = oR.data(); }      // its own copy is silenced while AVA has the music: heard from here instead
+            self->linkPeak.store(pk, std::memory_order_relaxed);
+        }
+        // with one instrument on each channel the bed no longer listens to the mix: a live player gets a way in of their own
+        if (feelL && gen && !song && self->chan) self->chan->guest(feelL, feelR, n);
+        const bool fed = !song && gen && self->chan && self->chan->finish(chanOut, n, eng->lookaheadSamples()) && self->chan->on.load();
+        eng->zoneFeed = fed ? chanOut : nullptr; eng->zoneFeedHz = fed ? self->chan->hz : nullptr;
         if (gen && self->jam) {
             // loops join the room, and the model leaves it while it is only being cued in headphones
             static thread_local std::vector<float> cL, cR;
@@ -531,17 +579,20 @@ void renderOutputBlock(OutputUnit* self, Engine* eng, float* dst, int n, int ch,
             self->jam->process(mL.data(), mR.data(), n, cL.data(), cR.data());
             self->cueL_ = cL.data(); self->cueR_ = cR.data();
         }
+        if (song && room) for (int i = 0; i < n; i++) { mL[i] += sL[i]; mR[i] += sR[i]; }
         if (have) {
+            if (song && !room) { static thread_local std::vector<float> eL, eR; eL.resize(n); eR.resize(n); const bool f = feelL != nullptr; for (int i = 0; i < n; i++) { eL[i] = mL[i] + sL[i] + (f ? feelL[i] : 0); eR[i] = mR[i] + sR[i] + (f ? feelR[i] : 0); } eng->process(eL.data(), eR.data(), vibPtr, n); } else
             // the generated music replaces the tap, which the live input was added to: so that a voice
             // or an instrument is still felt on the bed while the model plays, it joins the music here
             // (the engine's input only: what is heard of it goes straight to the speakers, undelayed)
-            if (gen && feelL && self->jam && self->jam->micFeel.load(std::memory_order_relaxed)) {
+            if (gen && feelL) {
                 static thread_local std::vector<float> eL, eR;
                 eL.resize(n); eR.resize(n);
                 for (int i = 0; i < n; i++) { eL[i] = mL[i] + feelL[i]; eR[i] = mR[i] + feelR[i]; }
                 eng->process(eL.data(), eR.data(), vibPtr, n);
             } else
             eng->process(mL.data(), mR.data(), vibPtr, n);   // analysis + visuals, and the engine zones
+            eng->zoneFeed = nullptr; eng->zoneFeedHz = nullptr;      // chanOut lives in this block only
             bool anyLive = false;
             for (int z = 0; z < NZONES; z++) if (!authored[z]) anyLive = true;
             const int look = eng->lookaheadSamples();
@@ -584,6 +635,7 @@ void renderOutputBlock(OutputUnit* self, Engine* eng, float* dst, int n, int ch,
             if (self->rec && gen) self->rec->push(mL.data(), mR.data(), outZ, n);
             self->micFx.bodyEcho(outZ, vibR, n);
             self->keyL_ = self->keyR_ = nullptr;
+            addOmni(self, eng, oL, oR, outZ, vibR, n);
             mixOutputBlock(self, eng, mL.data(), mR.data(), outZ, vibR, dst, n, ch);
             return;
         }
@@ -595,5 +647,6 @@ void renderOutputBlock(OutputUnit* self, Engine* eng, float* dst, int n, int ch,
     for (int z = 0; z < NZONES; z++) vibR[z] = eng->rightOut(z);
     self->micFx.bodyEcho(vibPtr, vibR, n);
     self->keyL_ = L.data(); self->keyR_ = R.data();
+    addOmni(self, eng, oL, oR, vibPtr, vibR, n);
     mixOutputBlock(self, eng, mL.data(), mR.data(), vibPtr, vibR, dst, n, ch);
 }
